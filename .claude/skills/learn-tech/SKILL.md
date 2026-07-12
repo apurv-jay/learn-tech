@@ -29,6 +29,7 @@ learning/
     ├── 04-how-to-use.md        # Phase 4 — where & how it's applied in real systems
     ├── 05-edge-cases.md        # Phase 5 — edge cases & how they're handled
     ├── 06-deep-dive.md         # Phase 6+ — deep down mode, end-to-end internals
+    ├── glossary.md             # look-at-a-glance: every key term + one-line definition
     ├── quizzes/
     │   ├── quiz-after-01.md
     │   ├── quiz-after-02.md
@@ -77,10 +78,10 @@ Every technology is taught in this exact progression. Do not skip, do not reorde
 
 1. If they named MORE THAN ONE, confirm which to start with (teach one fully, or interleave, but always in separate folders). Ask once, briefly.
 2. Read `references/teaching-method.md` and `references/deep-dive-mode.md`.
-3. Create the folder + `00-overview.md` (the roadmap of phases) + empty `progress.md`. Also create or update `learning/_index.md` to add this technology to the Active list.
+3. Create the folder + `00-overview.md` (the roadmap of phases) + empty `progress.md` + empty `glossary.md`. Also create or update `learning/_index.md` to add this technology to the Active list.
 4. Teach **Phase 1 only**. Write `01-why-it-exists.md`, then in chat give a short orientation pointing the user to it and telling them what they'll learn. STOP. Do not dump all phases at once — phase-wise means one phase, then a checkpoint.
 5. After they've read it, run the **MCQ quiz** for Phase 1 (see quiz format below). Save it to `quizzes/quiz-after-01.md`.
-6. Grade their answers, update `progress.md`, note any weak spots, then move to Phase 2 — and **the Phase 2 quiz must include 1-2 questions recalling Phase 1**, per the user's rule #6.
+6. Grade their answers, update `progress.md`, append the phase's newly-bolded terms to `glossary.md`, note any weak spots, then move to Phase 2 — and **the Phase 2 quiz must include 1-2 questions recalling Phase 1**, per the user's rule #6.
 7. Continue through phases. Always offer "deep down mode" once architecture is in place.
 
 ### When the user says "next phase" / "continue" (possibly with no technology named)
@@ -122,7 +123,7 @@ Q3. Kafka keeps messages on disk even after they're consumed. Why?
 
 ## Writing standards for every teaching file (mandatory)
 
-These three are non-negotiable in every phase file, because they are what turn reading into understanding:
+These are non-negotiable in every phase file, because they are what turn reading into understanding:
 
 **1. Diagrams.** Every phase file must contain at least one diagram, and architecture/flow/failure content must be a diagram, not prose. Default to **mermaid** fenced code blocks (```` ```mermaid ````), since they render in most markdown viewers. Use the right diagram type for the job:
 - `flowchart` for components, decision logic, and data flow.
@@ -133,6 +134,19 @@ Narrate the diagram immediately after it — point at the boxes and arrows in wo
 **2. Worked examples.** Never explain a concept in the abstract alone. Anchor it to the **running example** (one concrete backend chosen at the start and reused across all phases, e.g. "the order-processing service of a food-delivery app"). Show real, concrete values flowing through — an actual order, an actual message, actual numbers — not "some data". Prefer "when a customer places order #4471, here's what happens…" over "when a request arrives…".
 
 **3. Edge cases with worked examples.** In EVERY phase (not only the dedicated edge-cases phase), when a concept has a failure mode, boundary, or gotcha, surface it right there and walk it as a concrete example: what triggers it, what breaks, and how it's handled or mitigated. Phase 5 then collects and deepens these systematically. The pattern for each edge case is always: **Scenario → concrete example → what breaks → how it's handled** (with a mermaid diagram of the failure/recovery flow when it clarifies). See `references/edge-cases.md`.
+
+**4. Highlight key terms (for fast revision).** The FIRST time an important term or concept appears in a phase file, mark it in **bold** and immediately give a short inline definition. Format: **Term** — a one-line definition. Bold only genuinely important terms (the ones worth revising), not every noun — over-highlighting defeats the purpose. On later mentions of the same term in the same file, leave it in plain text. This lets the user skim a phase file and see every key term at a glance. Do NOT bold whole sentences; bold the term only.
+
+## The glossary (look-at-a-glance, per technology)
+
+Every technology folder has a `glossary.md` — a single flat list of every key term for that technology with a one-line definition, so the user can revise the whole vocabulary in one glance without re-reading phases.
+
+Rules for the glossary:
+- Create `learning/<tech>/glossary.md` when the technology is first started (empty scaffold is fine).
+- **After finishing each phase, append that phase's newly-bolded terms to the glossary.** Every term bolded in a phase file must end up in the glossary. Keep definitions to one line each.
+- Group terms by the phase they were introduced in, and within a group keep them in the order introduced (not alphabetical) so the glossary doubles as a learning-order recap. Optionally note the phase number next to each term.
+- Never duplicate a term; if it reappears in a later phase with more nuance, refine its single glossary line rather than adding a second entry.
+- The glossary is a *summary*, not a teaching file — one line per term, no diagrams, no examples. Depth lives in the phase files.
 
 ## Other writing guidance
 

@@ -19,6 +19,10 @@ A running example we'll use throughout: [pick one concrete backend, e.g. "the or
 
 ## Progress
 See progress.md. Currently: Phase 1 not started.
+
+## Revision aids
+- `glossary.md` — every key term with a one-line definition, at a glance.
+- Key terms are **bolded** in each phase file the first time they appear.
 ```
 
 ## 01-why-it-exists.md
@@ -239,6 +243,32 @@ sequenceDiagram
 
 ## Next up
 - Phase 1.
+```
+
+## glossary.md
+
+```markdown
+# Glossary — <TECH>
+
+> Look-at-a-glance: every key term with a one-line definition. Grouped by the phase that introduced it, in learning order. For depth, see the phase files.
+
+## Phase 1 — Why it exists
+- **[Term]** — one-line definition.
+
+## Phase 2 — Use cases
+- **[Term]** — one-line definition.
+
+## Phase 3 — Architecture & HLD
+- **[Term]** — one-line definition.
+
+## Phase 4 — Where & how used
+- **[Term]** — one-line definition.
+
+## Phase 5 — Edge cases
+- **[Term]** — one-line definition.
+
+## Phase 6 — Deep dive
+- **[Term]** — one-line definition.
 ```
 
 ## quizzes/quiz-after-NN.md
