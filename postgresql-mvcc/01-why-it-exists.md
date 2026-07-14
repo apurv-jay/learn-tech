@@ -110,7 +110,7 @@ in the table, even though only the last one (`9,000`) is "live".
 **What breaks if unhandled.** Those dead old versions pile up forever. The table bloats,
 disk fills, and scans get slower because they wade through corpses of old rows.
 
-**How it's handled (preview).** PostgreSQL runs a background cleaner called **VACUUM** that
+**How it's handled (preview).** PostgreSQL runs a background cleaner called <mark>**VACUUM**</mark> that
 reclaims space from old versions once no transaction could possibly still need them. We'll
 go deep on this in Phases 5 and 6 — for now, just hold onto the idea: *the price of "readers
 never block writers" is that PostgreSQL must garbage-collect old row versions.*
