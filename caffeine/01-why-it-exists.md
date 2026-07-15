@@ -48,7 +48,7 @@ Guava's `Cache` packaged all of this properly, and for years it was *the* answer
 
 This was a huge leap. But Guava's cache had two structural weaknesses that mattered more and more as services got bigger:
 
-1. **Eviction was LRU-ish (recency-only).** LRU keeps whatever was touched most recently. That sounds fine until a **scan** blows it away: a batch job that reads 10,000 rarely-used pairs once will evict your genuinely hot `GBP→INR` and `USD→EUR` just because they were touched slightly less recently. LRU is **frequency-blind** — it can't tell "touched once, ever" from "touched 4,000 times/minute."
+1. <mark>**Eviction was LRU-ish (recency-only).**</mark> LRU keeps whatever was touched most recently. That sounds fine until a **scan** blows it away: a batch job that reads 10,000 rarely-used pairs once will evict your genuinely hot `GBP→INR` and `USD→EUR` just because they were touched slightly less recently. LRU is **frequency-blind** — it can't tell "touched once, ever" from "touched 4,000 times/minute."
 
 2. **Reads had to do bookkeeping under contention.** To know what's "recently used," the cache must record every read. Guava did this with segmented locks (the pre-Java-8 `ConcurrentHashMap` design). Under heavy concurrent reads, threads contend on those segment locks *just to record that a read happened* — so the very act of measuring recency throttles throughput.
 
