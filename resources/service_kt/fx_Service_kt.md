@@ -4,7 +4,17 @@
 **Deployables:** `fx-api-service`, `fx-worker-service`, `fx-market-rate-service`
 **Environment documented:** `prod` (AWS account `383313560245`, region `eu-west-2` / London)
 **Telemetry window:** 2026-08-02 → 2026-09-01 (30 days), Datadog EU (`app.datadoghq.eu`)
-**Document written:** 2026-09-01 · **Branch inspected:** `pre-prod` (35 commits ahead of `master`; see [§19.1](#191-the-branch-you-check-out-is-not-what-runs-in-production))
+**Document written:** 2026-09-01 · **Branch inspected (first edition):** `pre-prod` @ `7ce5b9cf`  
+**Last updated:** 2026-12-21 · **Code state:** branch `master` @ `cbefcae0` (`cbefcae0cc12352c27d103e55670ac43c4ff55de`, 2026-12-15)
+
+> 🔄 **2026-12-21 refresh** (`7ce5b9cf..cbefcae0`: 13 release PRs to `master`, #316–#349). Read these first:
+> 1. **Prod is EKS-only.** The three ECS deploy workflows are deleted. Three EKS workflows build through shared-lib `build.yaml@main` on every push to `master` (§2.5, §15.1, §15.2, §17.1).
+> 2. **The images carry no Datadog agent.** Every Dockerfile uses `golden-base-images/java-runtime:21` with no dd-java-agent, no `DD_*` env and no OpenMetrics labels. A commit names VictoriaMetrics as the metrics store. The Datadog queries in §13 may return no data after 2026-12-14 (§5.2, §12.6, §12.7, §13).
+> 3. **Rate alerts were rebuilt.** Target alerts have three states (NEAR, REACHED, BREACHED). A new `DAILY_RATE` type exists. The peak rule is now 30-day max and 1.005 × 30-day average. Two new flags drive them (§3, §9, §10.7, §12.8).
+> 4. **Rate page V2** adds endpoints under `/rate-intelligence/v2`, calls to goblin-service and rewards-service with 1 s budgets, and new Redis caches (§8.2, §13.14).
+> 5. **§19.1 and §19.2 were already fixed in code on 2026-09-01.** All 35 `pre-prod` commits were on `master` from `f4204424` (2026-08-26). The legacy cron is commented out on `master` since 2026-08-07. The first edition compared against a stale local `master`.
+>
+> [§13.14 Performance & Metrics](#1314-performance--metrics--changes-since-2026-09-01) lists every change with its source. The production figures in §13 were not re-queried.
 
 ---
 
@@ -168,7 +178,7 @@ The three problems map cleanly onto the three deployables:
 |---|---|---|
 | Decide & publish the rate | `fx-worker-service` | `GlobalFxRatesCronRegistrar` → `GlobalForexRateServiceImpl.seedForexRates()` every 5s |
 | Serve the rate & history to the app | `fx-api-service` | `ForexRatesController`, `RateIntelligenceController` |
-| Watch rates for users | `fx-worker-service` | `RateIntelligenceAlertJob`, `PeakRateAlertEventHandler`, `RateIntelligenceDailyAlertEventHandler` |
+| Watch rates for users | `fx-worker-service` | `RateIntelligenceAlertJob`, `DailyRateAlertService`, `PeakRateAlertEventHandler`, `TargetRateAlertEventHandler` |
 | Record raw market data | `fx-market-rate-service` | `StreamerStarter` (LSEG WebSocket), `BackfillWorker` (LSEG DataScope REST) |
 
 #### Why it's built this way
@@ -232,7 +242,7 @@ The repo carries an unusually good written record. In chronological order, recon
 | **Multi-diaspora re-arch** (`documents/multi-diaspora-fx-rearch.md`) | The implicit "everything is quoted in INR" assumption removed end-to-end. `vance_fx_rate` gained `quote_currency`; every in-memory map went from `Map<Currency, …>` to `Map<CurrencyPair, …>`; the pair set moved into the `fx_pair_registry` feature flag. Legacy INR-only API and Redis contracts were **kept frozen** and new `/v2`, `V3` shapes added alongside. Driver: launching PHP (Filipino) corridors. |
 | **market-rate-service / LSEG** (`documents/MVP1_ARCHITECTURE.md`, `docs/superpowers/specs/2026-05-*`) | A third deployable added in ~May 2026 to stream LSEG real-time (RTO) ticks over WebSocket and backfill 10 years of history from LSEG DataScope Tick History. Written in phases P0–P5 with per-phase plan documents. |
 | **Rate Intelligence** (2026, ongoing) | The alert/insight surface: peak-rate, event-based and time-sensitive alerts in `rate_intelligence_alerts`, plus histogram, gauges, simulator and a prediction-service widget. Actively migrating off the legacy `rate_alerts` collection. |
-| **ECS → EKS migration** (in flight) | Prod still deploys to ECS via `aws ecs update-service`; stage moved to EKS (Mumbai) with ArgoCD in May 2026. As of this document, prod `fx-api-service` metrics carry **both** `platform:ecs` and `platform:eks` tags — the migration is partially live. |
+| **ECS → EKS migration** (🔄 done by 2026-12-21) | `4d89ff75` (on `master` 2026-12-14) deleted the ECS prod workflows. All three deployables deploy to prod London EKS through shared-lib `build.yaml@main` on every push to `master`. *First edition:* prod deployed to ECS via `aws ecs update-service`, and prod `fx-api-service` metrics carried both `platform:ecs` and `platform:eks` tags. |
 | **Rebrand** | Vance → Aspora. Package names (`tech.vance.*`), the "Vance rate" domain term and the `vance_fx_rate` table all predate the rebrand and were not renamed. |
 
 ---
@@ -259,7 +269,8 @@ Assume zero prior context. Every internal term, acronym, codename and enum value
 | **DLQ** | Dead Letter Queue. An SQS queue receiving messages that failed processing too many times. |
 | **effective provider** | Which of the three rate sources actually produced the published Vance rate for a pair on this cycle: `google_rates`, `market_rates` or `custom_rates`. Stored in `vance_fx_rate.effective_provider`. |
 | **eventbus** | The company-wide SQS FIFO event fabric. fx-service both produces to and consumes from `eventbus-fx-service-v2-prod-01.fifo`. |
-| **EVENT_BASED** | Rate-Intelligence alert type: fire when the live rate lands within ±2% of the user's chosen threshold. |
+| **DAILY_RATE** | 🔄 New alert type (2026-11). A daily rate update per corridor at its configured local send time, inside a send window (default 120 min). MoEngage event `DAILY_RATE_UPDATE`. `DailyRateAlertService` checks every 60 s. |
+| **EVENT_BASED** | Rate-Intelligence alert type: fire when the live rate lands within ±2% of the user's chosen threshold. 🔄 *2026-12-21:* now the **target alert**, with three states: NEAR (band from `near.lower_bound_percentage`, default 2.0), REACHED and BREACHED. Each state has its own cooldown (default 1440 min), field and MoEngage event (`TARGET_RATE_NEAR`, `_REACHED`, `_BREACHED`). Config: flag `rate_alert_trigger_config`. |
 | **feature flag** | A row in the MySQL `feature_flags` table holding a JSON blob, cached in Redis for 10 minutes. This service's *entire* rate-decision configuration lives in flags, not YAML. |
 | **fx-api / fx-api-service** | The customer/admin HTTP deployable. Note the **two different Datadog service names** — see [§19.6](#196-three-datadog-service-names-per-service). |
 | **fx-market-rate-service** | The LSEG ingestion deployable. Port 5017, context `/market-rate-service`. |
@@ -279,7 +290,7 @@ Assume zero prior context. Every internal term, acronym, codename and enum value
 | **normalisation / sharp-peak absorption** | Replacing an incoming Google rate with a rolling average when it exceeds the 5-minute average by more than `max_allowed_deviation_from_average` (default `0.005` = 0.5%). |
 | **OER / OXR / OpenExchangeRates** | Paid FX-rate REST vendor. Provider enum value `OPEN_EXCHANGE_RATE`. |
 | **outbox** | `market_rate_ticks_outbox` — a plain (non-time-series) Mongo collection mirroring each persisted tick, for Debezium CDC. TTL 72h. |
-| **PEAK_RATE** | Rate-Intelligence alert type: fire when the rate is within 3% of its 7-day high **and** above its 30-day average. |
+| **PEAK_RATE** | Rate-Intelligence alert type. 🔄 *2026-12-21 (`PeakRateRule`, `44f0f4e7`):* fire when the rate is ≥ its 30-day max **and** ≥ 1.005 × its 30-day average. *First edition:* within 3% of its 7-day high and above its 30-day average. |
 | **prediction-service** | Internal service serving rate-prediction "contests". Called inline from `GET /rate-intelligence` with a hard 3s budget; the widget hides on failure. |
 | **provider** (ambiguous!) | Used for three different things: the *rate source* (`FxRateProvider`: GOOGLE / MARKET_RATES / CUSTOM_RATES), the *market-data vendor* (`MarketFxRateProvider`: XE_COM / GOOGLE / OPEN_EXCHANGE_RATE), and the *tick vendor* (`meta.provider` = `lseg`). Read carefully. |
 | **quote currency** | The currency being bought. In `GBP→INR`, `INR` is the quote. Code: `CurrencyPair.quote()`. |
@@ -522,10 +533,10 @@ Component-scan scope differs sharply per module and this matters:
 | JWT | jjwt | 0.12.3 |
 | Analytics | `mixpanel-java` | 1.5.1 |
 | PDF | iText 7 + html2pdf (api-server) | 8.0.2 / 4.0.1 |
-| Tracing | Datadog Java agent | 1.56.1 |
-| Internal libs | `tech.vance.commons:{springboot,msg,core,eventbus-producer,monitoring,metrics}-commons` | 3.0.2 (metrics 3.3.5) |
-| Internal libs | `tech.vance.commons:{ia,ui}-commons` | 2.3.34 |
-| Containers | `eclipse-temurin:21-jdk` | |
+| Tracing | 🔄 None in the image since `5d47e0e3` (on `master` 2026-12-14). First edition: Datadog Java agent | 1.56.1 at the first edition |
+| Internal libs | `tech.vance.commons:{springboot,msg,core,eventbus-producer,monitoring,metrics}-commons` | 🔄 `javaCommonsVersion` **3.5.3** in all modules (was 3.0.2; metrics 3.3.5) |
+| Internal libs | `tech.vance.commons:{ia,ui}-commons` | 🔄 **2.8.12** in api-server and shared-library. market-rate-service stays at 2.3.34 |
+| Containers | 🔄 `441250065216.dkr.ecr.ap-south-1.amazonaws.com/golden-base-images/java-runtime:21` (JRE; `bd9c8224`). First edition: `eclipse-temurin:21-jdk` | |
 
 > 🔥 **Incident risk — the resilience4j split.** `shared-library` declares `resilience4j-spring-boot2`; api-server and market-rate-service declare `-spring-boot3`. Both starters auto-configure a bean named `spelResolver`, and Spring 6 refuses to override — the context fails to load. Both consuming modules work around it, but *differently*: api-server uses a global `configurations.all { exclude … 'resilience4j-spring-boot2' }`; market-rate-service excludes it only on the `project(':shared-library')` dependency. **The worker does neither** — it has no explicit resilience4j dependency and inherits boot2 transitively. Adding `-spring-boot3` to the worker without an exclude will break its boot.
 
@@ -763,7 +774,7 @@ fx_service_V2/
 | Package | Purpose |
 |---|---|
 | `jobs/` | `GlobalForexRateWorkerJob` (12-hourly cleanup), `MarketRateWorkerJob` (10-min vendor fetch), `RecentFxRatesjob` (3 seeding schedules), `RateLoggingJob` (5s competitor benchmark), `RateIntelligenceAlertJob` (3 alert schedules), `AlertCronJobV2` (legacy daily alerts). |
-| `consumer/` | `FxRatesEventConsumer` (fx-rates-processor-queue), `FxSyncRequestConsumer` (fx-sync-request-queue), `PeakRateAlertEventHandler` + `RateIntelligenceDailyAlertEventHandler` (eventbus). |
+| `consumer/` | `FxRatesEventConsumer` (fx-rates-processor-queue), `FxSyncRequestConsumer` (fx-sync-request-queue), `PeakRateAlertEventHandler` + `TargetRateAlertEventHandler` (eventbus; 🔄 replaced `RateIntelligenceDailyAlertEventHandler` in `a519ab6e`). |
 | `config/scheduling/` | The dedicated single-thread `global-fx-rates-cron` scheduler and the registrar that schedules `seedForexRates` every 5s. |
 | `config/sqs/` | Three SQS consumer-manager configs. |
 | `controller/` | `HealthController` only. |
@@ -1029,7 +1040,7 @@ All five H2 tables share the identical shape (`AbstractForexRateMem`) and the id
 | `is_enabled` | BOOLEAN | yes | — | Master on/off | `1` |
 | `feature_value` | TEXT | **no** | — | JSON blob | `{"entries":[…]}` |
 
-**The four flags this service reads** (`FeatureFlagName`):
+**The four flags this service read at the first edition** (`FeatureFlagName`). 🔄 *2026-12-21:* there are now six. The new ones are `rate_alert_trigger_config` (target and daily alert timing, see §10.7) and `rate_page_v2_config` (rate page V2 content: `corridors.<CUR>.{slider_amounts, competitor_strip_enabled, share_text, share_text_boosted, refer_and_earn, widget_images, …}`, `providers`, `alert_sheets`, `rate_notes`; read by `RatePageV2ConfigReader`):
 
 | Flag | Consumed by | Shape |
 |---|---|---|
@@ -1226,6 +1237,8 @@ Indexes: `market_rates` → `{provider:1, fromCurrency:1, toCurrency:1}` **uniqu
 > ⚠️ **Gotcha:** the three writes in `bulkSave` (snapshot, critical history, converter history) are **not transactional**. The code comment is explicit: *"Snapshot before history: snapshot powers live reads … so on a partial failure between these writes we'd rather have stale history than stale live rates."*
 
 ### 7.4.3 Alerts & product-config family
+
+> 🔄 **2026-12-21:** a new collection `rate_alert_events` holds the alert funnel: `ALERT_CONDITION_MET` and `MOENGAGE_EVENT_TRIGGERED` rows for target and daily alerts. Indexes `created_at_idx` and `user_created_at_idx`. No TTL. Analytics reads it through Debezium. `rate_intelligence_alerts` gains `near_target_triggered_at`, `target_reached_triggered_at` and `target_breached_triggered_at`, and `alert_type` gains `DAILY_RATE`.
 
 `rate_alerts` (legacy) — `RateAlert.java`:
 
@@ -1595,6 +1608,13 @@ An endpoint with **no annotation** under `/admin/**` is therefore **completely u
 
 ## 8.2 Customer endpoints (fx-api-service, base `/fx-api-service`)
 
+> 🔄 **New since 2026-09-01: rate page V2** (`RatePageV2Controller`, JWT, base `/rate-intelligence/v2`):
+> - `GET /rate-intelligence/v2`: the page payload.
+> - `GET /rate-intelligence/v2/live/{baseCurrency}/{quoteCurrency}`: the live rate. The app polls it every 10 s, and a 3 s Redis cache (`FxService_RatePageRate`) absorbs the polls.
+> - `PATCH /rate-intelligence/v2/rate-alert` with body `{alert: PEAK|TARGET|DAILY, enabled, rate}`.
+>
+> `GET /rate-intelligence` now also reads the `x-app-platform` header. No traffic or latency figures exist for these endpoints in the repo.
+
 ### `GET /rates/{baseCurrency}` — the rate chart (v1, INR-only)
 
 | | |
@@ -1699,7 +1719,7 @@ All under `/fx-api-service/admin/**`, which **bypasses JWT** by path. The annota
 
 | Method | Path | Auth annotation | Purpose | Volume/day |
 |---|---|---|---|---|
-| POST | `/admin/ia/v1/query` | **none** ⚠️ | Intelligent-Aggregation provider: returns `LATEST_FX_RATE`, `FX_RATES_HISTORICAL_SUMMARY`, `RATE_ALERTS_SUMMARY` for a user+country | **80,454** |
+| POST | `/admin/ia/v1/query` | **none** ⚠️ | Intelligent-Aggregation provider: returns `LATEST_FX_RATE`, `FX_RATES_HISTORICAL_SUMMARY`, `RATE_ALERTS_SUMMARY` for a user+country. 🔄 *2026-12-21:* it also returns `FX_RATES_ONE_MONTH_TREND`, `fx_rates_five_day_trend` and `fx_rate_peak_status`, and `RATE_ALERTS_SUMMARY` adds `is_peak_rate_alert_enabled` | **80,454** |
 | GET | `/admin/rates/{baseCurrency}` | `@ServiceTokenAuthorizer` | Admin chart data, INR-only. `time_span`, `required_data_points` | 429 |
 | GET | `/admin/v2/rates/{base}/{quote}` | `@ServiceTokenAuthorizer` | Pair-aware version | 0 (no traffic) |
 | POST | `/admin/fx-rates/get-and-sync` | `@ServiceTokenAuthorizer` | Publish an async sync request to SQS **and** return current rates (INR-only map) | 31.9 |
@@ -1839,7 +1859,7 @@ flowchart LR
       CONS2["FxSyncRequestConsumer"]
       RIPROD["RateIntelligenceEventProducer"]
       EH1["PeakRateAlertEventHandler"]
-      EH2["RateIntelligenceDailyAlertEventHandler"]
+      EH2["TargetRateAlertEventHandler"]
     end
     subgraph API["fx-api-service"]
       SYNCPUB["FxSyncRequestPublisher"]
@@ -1960,13 +1980,13 @@ Error handling (`receive`, lines 73-87): any exception is logged **with the full
 | `MessageGroupId` | the **currency name** (`GBP`, `AED`, …) → per-currency ordering, 4-way parallelism |
 | `MessageDeduplicationId` | `UUID.randomUUID()` |
 | Producer | `RateIntelligenceEventProducer` (worker) |
-| Consumers | `PeakRateAlertEventHandler`, `RateIntelligenceDailyAlertEventHandler` — both `implements EventHandler`, dispatched by name via `EventConsumer` from `tech.vance.commons:eventbus-producer` |
+| Consumers | `PeakRateAlertEventHandler`, `TargetRateAlertEventHandler` (🔄 replaced `RateIntelligenceDailyAlertEventHandler` in `a519ab6e`) — both `implements EventHandler`, dispatched by name via `EventConsumer` from `tech.vance.commons:eventbus-producer` |
 
 **Event names** (`RateIntelligenceEventType.getEventBusName()` = `"<event>.<subEvent>".toLowerCase()`):
 
 | Enum | Event bus name | Handler |
 |---|---|---|
-| `GBP_INR_RATE` | `fx_rate.gbp_inr` | `RateIntelligenceDailyAlertEventHandler` |
+| `GBP_INR_RATE` | `fx_rate.gbp_inr` | `TargetRateAlertEventHandler` (🔄 2026-12-21) |
 | `AED_INR_RATE` | `fx_rate.aed_inr` | same |
 | `EUR_INR_RATE` | `fx_rate.eur_inr` | same |
 | `USD_INR_RATE` | `fx_rate.usd_inr` | same |
@@ -2008,7 +2028,7 @@ Every `@Scheduled` in the repo, with its measured production behaviour. All coun
 |---|---|---|---|---|---|---|
 | **Google rate poll** | `*/5 * * * * *` (programmatic, dedicated pool) | `GlobalForexRateServiceImpl.seedForexRates` | **16,875.6** | **61.7 ms** | **7.070 s** | `fx.google.seed_rates` |
 | Rate logging | `initialDelay 10s, fixedDelay 5s` | `RateLoggingJob.run` | **16,729.7** | **4.44 ms** | 2.175 s | `fx.worker.rate_logging_job` |
-| Rate-intelligence event publish | `initialDelay 120s, fixedDelay 10s` | `RateIntelligenceAlertJob.publishRateEvents` | **8,371.9** | **41.2 ms** | 1.762 s | `fx.worker.rate_intelligence_alert_job` |
+| Rate-intelligence event publish | 🔄 `initialDelay 120s`, then last completion + `rate_alert_trigger_config.target.frequency_seconds` (default 10 s), via `RateAlertSchedulingConfig` | `RateIntelligenceAlertJob.publishRateEvents` | **8,371.9** | **41.2 ms** | 1.762 s | `fx.worker.rate_intelligence_alert_job` |
 | Market-rate vendor fetch | `0 */10 * * * *` | `MarketRateWorkerJob.scheduleMarketRatesJob` | **142.77** | **3.103 s** | **21.626 s** | `fx.worker.market_rate_job` |
 | Peak-rate check | `initialDelay 5m, fixedDelay 10m` | `RateIntelligenceAlertJob.checkPeakRateEvents` | **139.57** | **13.738 s** | **55.177 s** | `fx.worker.peak_rate_check_job` |
 | Seed 10-minute series | `fixedDelay 10m` (method named `…EveryXHours`) | `RecentFxRatesjob.schedulerSeedFxRatesEveryXHours` | **139.57** | — | — | `fx.worker.seed_rates_x_hours` |
@@ -2016,7 +2036,8 @@ Every `@Scheduled` in the repo, with its measured production behaviour. All coun
 | Cleanup expired global rates | `0 0 */12 * * *` | `GlobalForexRateWorkerJob.cleanupExpiredGlobalRates` | **2** | **830 ms** | — | `fx.worker.cleanup_expired_rates` |
 | Daily average | `0 55 11 * * ?` UTC | `RecentFxRatesjob.schedulerSeedDailyAverageFxRates` | **1** | — | — | `fx.worker.seed_daily_avg_rates` |
 | Time-sensitive alerts | `0 30 3 * * *` | `RateIntelligenceAlertJob.triggerTimeSensitiveAlerts` | **1** | — | — | `fx.worker.time_sensitive_alert_job` |
-| **Legacy daily alerts ×4** | `initialDelay 110–150s, fixedDelay 15s` — **commented out on `pre-prod`, live on `master`** | `AlertCronJobV2.schedule{Aed,Gbp,Eur,Usd}Alerts` | **5,338.2 each** (21,352.8 total) | 31.1 ms | 2.427 s | `fx.worker.alert_cron_v2.{aed,gbp,eur,usd}`, `fx.alert.trigger_daily_v2` |
+| 🔄 Daily rate alerts (new) | `initialDelay 60s, fixedDelay 60s` | `RateIntelligenceAlertJob.triggerDailyRateAlerts` → `DailyRateAlertService` | not measured | — | — | `fx.worker.daily_rate_alert_job` |
+| **Legacy daily alerts ×4** | `initialDelay 110–150s, fixedDelay 15s` — **commented out on `master` since `e99161d2` (2026-08-07)** (🔄 2026-12-21; the first edition said live on `master`) | `AlertCronJobV2.schedule{Aed,Gbp,Eur,Usd}Alerts` | **5,338.2 each** (21,352.8 total) | 31.1 ms | 2.427 s | `fx.worker.alert_cron_v2.{aed,gbp,eur,usd}`, `fx.alert.trigger_daily_v2` |
 
 > 🔥 **Incident risk — `fx.worker.peak_rate_check_job` mean duration is 13.7 s with a max of 55.2 s**, against a `fixedDelay` of 10 minutes. It is not close to overrunning, but it is by far the slowest recurring job. Each run does four `getPeakRateStats` Mongo aggregations over 30 days of `forex_rate` — an unbounded, growing collection with no TTL. **This job gets slower every day.** At the current trajectory it will eventually exceed its 10-minute window. See [§19.5](#195-the-peak-rate-check-scales-with-an-unbounded-collection).
 
@@ -2756,6 +2777,14 @@ sequenceDiagram
 
 ## 10.7 Flow — Rate Intelligence alerts (three types)
 
+> 🔄 **Updated 2026-12-21. The alert engine was rebuilt after this section was written** (`a519ab6e` #333, `44f0f4e7` #337, `eea0f3a2`). Read this before the rest of §10.7, which describes the first edition.
+> - **Target alerts** (formerly EVENT_BASED): `TargetRateAlertEventHandler` → `TargetRateAlertService` replaces `RateIntelligenceDailyAlertEventHandler`. Three states: NEAR, REACHED, BREACHED. Each has its own cooldown, field (`near_target_triggered_at`, `target_reached_triggered_at`, `target_breached_triggered_at`) and MoEngage event (`TARGET_RATE_NEAR`, `_REACHED`, `_BREACHED`), which replace `RATE_ALERTS`. The check runs up to 3 Mongo queries per rate event (it was 1), and no index covers them.
+> - **Peak alerts:** `PeakRateRule` fires when the rate is ≥ the 30-day max and ≥ 1.005 × the 30-day average. The aggregation now takes `$max(rate)` over 30 days, but the `$match` still scans 30 days of `forex_rate` (§19.5). The 6 h cooldown and `PAGE_SIZE` 500 are still constants.
+> - **Daily alerts** (new type `DAILY_RATE`): `DailyRateAlertService` runs every 60 s. It sends per corridor at the configured local time, inside a send window (default 120 min). MoEngage event `DAILY_RATE_UPDATE`.
+> - **Config:** flag `rate_alert_trigger_config`. Defaults: `target.frequency_seconds` 10, per-state `enabled` true, `cooldown_minutes` 1440, `near.lower_bound_percentage` 2.0, `daily.send_window_minutes` 120, `daily.corridors` empty (`RateAlertTriggerConfig.java:53-56`).
+> - **Back-pressure:** alert paths stop at the first MoEngage queue rejection and stamp only the alerts that were sent. The rest retry on a later run (`RateAlertSender.java:76-113`).
+> - **Funnel:** each target or daily alert writes `ALERT_CONDITION_MET` and `MOENGAGE_EVENT_TRIGGERED` rows to `rate_alert_events`.
+
 ### What's happening (plain English)
 
 Three different promises to the user, three different mechanisms:
@@ -3046,6 +3075,8 @@ Every mirror call is wrapped in try/catch and logged (`"[AlertService] Failed to
 ### Why it's built this way
 
 > 💡 **Why disable rather than delete on the mirror.** The comment at `AlertServiceImpl.java:79-80`: *"Switch the mirror off rather than deleting it, so the threshold survives and re-creating the legacy alert restores the user's setting."* A delete-then-recreate cycle would lose the user's chosen rate.
+
+> 🔄 **2026-12-21:** fixed in code. The legacy cron is commented out on `master` too, since `e99161d2` (2026-08-07). See §19.2.
 
 > 🔥 **Incident risk — double notification.** The javadoc on `AlertCronJobV2` is unambiguous: *"A user present in both collections would receive two pushes a day, because the 24h cooldown is stamped per document and does not dedupe across collections."* Legacy `DAILY_ALERT` and mirrored `EVENT_BASED` both emit the `RATE_ALERTS` MoEngage event. The `pre-prod` branch fixes this by commenting out the legacy cron. **On `master` — which is what is deployed — the legacy cron is still running at 5,338 invocations/day per currency.** See [§19.2](#192-the-legacy-daily-alert-cron-is-documented-as-off-but-is-running-in-prod).
 
@@ -3684,6 +3715,8 @@ spring.mvc.throw-exception-if-no-handler-found: true
 
 ## 12.6 Tracing
 
+> 🔄 **2026-12-21:** the Datadog Java agent is gone from every image (`5d47e0e3`, on `master` 2026-12-14), together with all `DD_*` env vars and the `com.datadoghq.ad.*` labels. This section describes the first edition. Where traces go now, if anywhere, is defined outside this repo.
+
 Datadog Java agent 1.56.1, downloaded into every image at build time. `DD_TRACE_ENABLED=true`, `DD_RUNTIME_METRICS_ENABLED=true`, and **continuous profiler on** (`DD_PROFILING_ENABLED`, CPU, wall-clock, allocation and heap, 60s upload period, stack depth 128).
 
 APM service names: `fx-api-service`, `fx-worker-service`, `fx-market-rate-service` (from the platform), while `DD_SERVICE` in the Dockerfiles is `fx-api` / `fx_worker` / `fx-market-rate` — see [§19.6](#196-three-datadog-service-names-per-service).
@@ -3692,7 +3725,7 @@ Trace metrics observed: `trace.servlet.request.{hits,errors}` and `trace.servlet
 
 ## 12.7 Metrics emission
 
-Three mechanisms, all landing on `/actuator/prometheus` and scraped by the Datadog agent's OpenMetrics check (configured by the `com.datadoghq.ad.*` Docker labels):
+Three mechanisms, all landing on `/actuator/prometheus`. At the first edition, the Datadog agent's OpenMetrics check scraped it (configured by the `com.datadoghq.ad.*` Docker labels). 🔄 *2026-12-21:* those labels are removed, and a commit message (`4e5a32a9`) names VictoriaMetrics as the metrics store. New metrics: the gauge `fx.vance.rate` (`fx_vance_rate{base,quote,source}`, `source` = `vance`, `google_raw` or `market`, NaN when a value is missing; aggregate with `max by (base,quote,source)`) and the timer `fx.worker.daily_rate_alert_job`.
 
 | Mechanism | Used for | Example |
 |---|---|---|
@@ -3708,7 +3741,7 @@ Full inventory: [§13.9](#139-full-custom-metric-inventory).
 
 ## 12.8 Feature flags
 
-Four flags, all MySQL rows cached in Redis for 10 minutes. See [§7.3.2](#732-feature_flags--the-configuration-surface) and [§22.2](#222-full-feature-flag-reference).
+Six flags (🔄 four at the first edition; `rate_alert_trigger_config` and `rate_page_v2_config` are new), all MySQL rows cached in Redis for 10 minutes. See [§7.3.2](#732-feature_flags--the-configuration-surface) and [§22.2](#222-full-feature-flag-reference).
 
 There is **no percentage rollout, no user targeting, no kill-switch framework.** These are typed JSON config blobs, not flags in the LaunchDarkly sense. The closest thing to a kill switch is `market-rates.currencies[].force_enabled` (pin a pair to the vendor rate) and `custom_rates` (pin a literal rate).
 
@@ -3788,6 +3821,8 @@ None. All strings are English literals, several assembled in code (`baseCurrency
 # 13. Production behaviour & metrics (Datadog)
 
 **All figures below are real queried values.** Window: **2026-08-02 → 2026-09-01** (30 days) unless a row says otherwise; `env:prod`; Datadog EU (`app.datadoghq.eu`). The exact query is printed with every table. Where a signal has no metric, the row says `⚠️ Not instrumented` and proposes one.
+
+> 🔄 **2026-12-21:** these figures were not re-queried. Since `5d47e0e3` (on `master` 2026-12-14) the images carry no Datadog agent and no OpenMetrics labels. So most queries below (APM `trace.*`, `jvm.*`, OpenMetrics `fx_*`) may return no data after that date. Pull them again from the current metrics store (a commit names VictoriaMetrics). See [§13.14](#1314-performance--metrics--changes-since-2026-09-01).
 
 **A note on the two counting systems.** Two independent pipelines measure this service:
 - **Prometheus / OpenMetrics** — the app's `/actuator/prometheus` endpoint, scraped by the Datadog agent, namespaced `fx_api.*`, `fx_worker.*`, `fx_market_rate_service.*`. **Exact counts, no sampling. No percentiles** (the histograms don't publish quantiles for HTTP).
@@ -4295,6 +4330,27 @@ Over the whole day: **~214,000 HTTP requests, 16,900 pipeline cycles, 66 provide
 
 **"The peak-rate job is eating the worker."** `fx.worker.peak_rate_check_job` mean creeps from 13.7 s toward 600 s. No monitor covers it. The first visible symptom is worker heap climbing past 42% and GC pauses lengthening, then the 10-minute job overlapping itself. **Nothing alerts on this today.**
 
+## 13.14 Performance & Metrics — changes since 2026-09-01
+
+Added 2026-12-21. Compares `7ce5b9cf` (first edition) with `master` @ `cbefcae0`.
+
+| Change | Value | Status | Source |
+|---|---|---|---|
+| Hikari pool eviction on Aurora failover | On a `DB_FAILOVER` event (Redis channel `rds-cluster-events`) with a matching `cluster_id`, the primary pool is evicted at once, then after 15 s and 30 s. The subscriber retries every 5000 ms, so startup does not need Redis. **Off by default** (`DB_FAILOVER_ENABLED:false`). api-server and worker only | Confirmed (15 s / 30 s timing is in java-commons) | `f3de8bc6`; `shared-library/.../config/db/DbFailoverConfig.java`; `app.db-failover.*` |
+| New HTTP budgets | `GOBLIN_RATE_PAGE`: 1 s socket, 1 s connection-request, 1 s response, pool 100/100, 0 retries. `REWARDS_SERVICE`: 1 s / 1 s / 1 s, pool 20/20, 0 retries | Confirmed | api-server `application.yaml` `rest-template.rest-templates.*` |
+| New Redis caches | `FxService_UserCountry` 1440 min, `FxService_ReferralLink` 1440 min, `FxService_RatePageRate` 3 s. They keep the 10 s rate-page poll off MySQL and user-service | Confirmed | api-server `application.yaml` `caches.cache-list`; `RatePageLookups.java` |
+| MoEngage back-pressure | Alert paths stop at the first queue rejection and stamp only sent alerts | Confirmed. The queue size (1,000 events, one drain thread) is only in the commit message | `eea0f3a2`; `RateAlertSender.java:76-113` |
+| Target-alert DB load | Up to 3 Mongo queries per rate event (was 1). No covering index | Confirmed in code. Load impact inferred | `TargetRateAlertService.java:37-82` |
+| Peak aggregation | `$max(rate)` over 30 days, not a 7-day `$cond`. The `$match` still scans 30 days of `forex_rate` | Confirmed | `44f0f4e7`; `HistoricalForexRateAggregateRepo.getPeakRateStats` |
+| Datadog agent removed | No agent, no profiler, JRE base image. Lower CPU and allocation overhead is likely | Removal confirmed. Overhead effect inferred | `5d47e0e3`, `bd9c8224` |
+| New metrics | Gauge `fx.vance.rate` → `fx_vance_rate{base,quote,source}`. Timer `fx.worker.daily_rate_alert_job` | Confirmed | `4e5a32a9`, `da7f4c1f`; `FxRateGaugeObserver.java`; `RateIntelligenceAlertJob.java:51` |
+| Alert funnel data | `rate_alert_events` rows make target and daily alert volume measurable | Confirmed | `RateAlertSender.java`, `RateAlertEvent.java` |
+| Load-test target (unchanged, not in the first edition) | 1000 rps on `/v1/ticks/latest` for 5 min, p95 < 50 ms, errors < 0.1%. This is a **goal, not a result** | Confirmed | `market-rate-service/src/test/gatling/simulations/TickReadLoadSimulation.scala` |
+| Monitors and dashboards as code | `alerts/fx-service/monitors.json` (25 Datadog monitors) and the two dashboard JSONs are unchanged since 2026-07-28. They may now show No Data | Confirmed (no data inferred) | `git log -- alerts/` |
+| New LSEG RIC | `INRAED=R` in the default RIC list (now 17) and the read allow-list. Backfill window `PT6H`, "volume not yet measured" | Confirmed | `a44bc448`; `market-rate-service/src/main/resources/application.yaml` |
+
+**Not found in repo (fill in by hand):** every §13 figure on the current platform (QPS, p50/p95/p99, error rates, job run counts, Hikari pending connections, heap and pod counts). QPS and latency for `/rate-intelligence/v2`, `/v2/live`, `PATCH /v2/rate-alert`, the goblin rate-page calls and the rewards-service calls (the new clients have no `@MeteredOperation`). Daily alert volume for target, daily and peak alerts. `rate_alert_events` growth and size. `INRAED=R` tick volume. Load-test results.
+
 ---
 
 # 14. Failure modes & resilience
@@ -4313,6 +4369,7 @@ Over the whole day: **~214,000 HTTP requests, 16,900 pipeline cycles, 66 provide
 | 8 | **Redis down / circuit open** | 🔥 **Every Redis consumer loses the rate after 60 s** | goblin-service and others see a missing rate. fx-api itself looks healthy. | `[P1] Redis Cache Circuit Breaker Open`; `redis.circuit_breaker.state ≥ 1` | Circuit breaker keeps the pipeline running; MySQL and Mongo stay current | Pipeline yes, **consumers no** |
 | 9 | **MySQL down** | Total | Rate reads and writes fail; feature flags fall back to code defaults after the 10-min cache expires | HikariCP metrics, 5xx spike, `[P0] GET /rates 2%` | None | No |
 | 10 | **MySQL slow / pool exhausted** | Latency, then errors | Slow then failing requests | `[P1] HikariCP Pending Connections ≥ 1` — **observed at 30** | Pool 15, 30 s connect timeout | No |
+| 10a | **Aurora failover** (🔄 handler added 2026-12-15) | The pool may hold dead connections after the writer moves (inferred) | Errors until the connections are replaced (inferred) | — | `DbFailoverConfig` evicts the Hikari pool on a `DB_FAILOVER` event on Redis channel `rds-cluster-events`: at once, after 15 s and after 30 s. **Off by default** (`DB_FAILOVER_ENABLED=false`). api-server and worker only | Only when enabled |
 | 11 | **MongoDB down** | History, alerts, ticks | Charts empty after a pod restart; alerts stop; ticks stop | Mongo driver metrics; `"Empty forex rates search result"` WARNs | Rate calculation survives (MySQL + Redis); H2 keeps serving until the pod restarts | Partly |
 | 12 | **user-service down** | 🔥 `/rates/{base}`, `/rate-intelligence`, `/rate-intelligence/rate-alert` all fail | Blank FX screen | 5xx on those URIs; user-vault span errors | **None.** Hard dependency. | No |
 | 13 | **goblin-service slow** | `/rate-intelligence` latency | Slow Rate Intelligence screen, up to 15 s | p99 on `/rate-intelligence`; goblin span p99 | ⚠️ **No dedicated timeout budget** — shared 15 s default | No |
@@ -4376,6 +4433,8 @@ flowchart TD
 
 ## 15.1 Deploy
 
+> 🔄 **Updated 2026-12-21:** the ECS deploy described below is gone. `4d89ff75` (on `master` 2026-12-14) deleted `deploy-fx-{api,worker,market-rate}-prod.yml`. Prod now deploys through `deploy-fx-api-service-eks-prod-london.yml`, `deploy-fx-worker-service-eks-prod-london.yml` and `deploy-fx-market-rate-service-eks-prod-london.yml`. Each calls `Vance-Club/shared-lib/.github/workflows/build.yaml@main` with `environment: prod`, `aws_region: eu-west-2`, `java_version: "21"` and `gradle_profile: prod`. They run on every push to `master` with no path filter, and `workflow_dispatch` has no inputs. The `-x test` flag, the `triggered_by_user` input and the two fx-api deploy paths below no longer exist. Whether shared-lib runs tests, and how EKS rolls back, is defined outside this repo.
+
 ### What's happening (plain English)
 
 Pushing to `master` builds a container, pushes it to ECR and tells ECS to replace the running tasks. There is no manual approval step, no canary and no automated rollback. Each of the three services has its own workflow, triggered only when files it cares about change.
@@ -4416,6 +4475,8 @@ Manual deploy: **Actions → the workflow → Run workflow**, and supply `trigge
 > ⚠️ **Gotcha:** two api-server deploy paths run in parallel (ECS and EKS), and the EKS one has **no path filter** so it fires on every `master` push. This matches the metric tags, which show `platform:ecs` **and** `platform:eks` for `fx-api-service`. Confirm which one actually serves production traffic before debugging a "my change didn't take effect" report.
 
 ## 15.2 Rollback
+
+> 🔄 **2026-12-21:** options 1 and 2 below are ECS commands and no longer apply. Option 3 (`git revert` on `master`) still redeploys, now through the EKS workflows. The EKS rollback path is defined outside this repo (k8s-manifests and ArgoCD).
 
 **There is no rollback workflow.** Options, in order of preference:
 
@@ -4914,10 +4975,10 @@ The prod profile *does* override `goblin-service.admin-token` from Secrets Manag
 
 | | **local** | **stage (stg)** | **prod** |
 |---|---|---|---|
-| Platform | Docker Compose + `bootRun` | **EKS, Mumbai** (ArgoCD, since May 2026) | **ECS, London** — plus a partial EKS rollout for fx-api |
+| Platform | Docker Compose + `bootRun` | **EKS, Mumbai** (ArgoCD, since May 2026) | 🔄 **EKS, London** for all three deployables (ECS workflows deleted 2026-12-14) |
 | AWS account | — | vance-core-stg | **383313560245** |
 | Region | — | `ap-south-1` | `eu-west-2` |
-| Cluster | — | `vance-core-stage-mumbai-01-*` | `vance-core-prod-london-01-backend-cluster` (ECS) / `vance-core-prod-london-01-application-cluster` (EKS) |
+| Cluster | — | `vance-core-stage-mumbai-01-*` | `vance-core-prod-london-01-application-cluster` (EKS). 🔄 The ECS cluster `vance-core-prod-london-01-backend-cluster` is no longer a deploy target |
 | Secrets | `optional:aws-secretsmanager:vance-core/stage/mumbai/01/service/secrets/fx-service` | `optional:` stage paths | **required**, no default |
 | MySQL pool | 5 | `minimum-idle 2 / max 5` | `minimum-idle 5 / max 15` |
 | Redis pool | small | `max-active 10 / min-idle 2 / max-idle 5 / max-wait 200ms` | `max-active 50 / min-idle 15 / max-idle 25 / max-wait 2s` |
@@ -5010,8 +5071,9 @@ The prod profile *does* override `goblin-service.admin-token` from Secrets Manag
 
 ```
 -XX:+UseG1GC -XX:MaxGCPauseMillis=100 -XX:+UseStringDeduplication -XX:+UseContainerSupport
--Dlogging.level.root=info -javaagent:/app/dd-java-agent.jar
+-Dlogging.level.root=info
 ```
+🔄 *2026-12-21:* `-javaagent:/app/dd-java-agent.jar` is removed (`5d47e0e3`). Source: `docker/*/Dockerfile-prod:30`.
 plus `-XX:MaxRAMPercentage=75` **on market-rate-service only**.
 
 > ⚠️ **Gotcha:** `-Dlogging.level.root=info` is passed via `JAVA_TOOL_OPTIONS`, which **outranks** `application.yaml`. Changing `logging.level.root` in YAML has no effect; you must change the Dockerfile.
@@ -5040,9 +5102,9 @@ See [§7.3.2](#732-feature_flags--the-configuration-surface) and [§22.2](#222-f
 | Module | Test files | Character |
 |---|---|---|
 | `market-rate-service` | **63** | By far the best-tested. Unit tests, Testcontainers integration tests (`*IT`), a fake Jetty-12 LSEG WebSocket server, LocalStack S3, WireMock, Awaitility, plus two manual real-vendor smoke runners. |
-| `shared-library` | **39** | Unit tests for adapters, clients, DTOs, observers, the auth aspect, repositories, the config manager, the alert services. |
-| `api-server` | **4** | `FxPairAdminServiceTest`, `FxRatesConfigAdminServiceTest`, `RateIntelligenceServiceImplTest`, `RateAlertBandResolverTest`. |
-| `worker` | **3** | Support scaffolding only (`AbstractIntegrationTest`, `MongoTestContainer`, `RedisTestContainer`) — **zero actual tests**. |
+| `shared-library` | **48** (🔄 39 at the first edition) | Unit tests for adapters, clients, DTOs, observers, the auth aspect, repositories, the config manager, the alert services. |
+| `api-server` | **10** (🔄 4 at the first edition; `FxIADataSourceServiceTest` now exists) | `FxPairAdminServiceTest`, `FxRatesConfigAdminServiceTest`, `RateIntelligenceServiceImplTest`, `RateAlertBandResolverTest`. |
+| `worker` | **5** (🔄 3 at the first edition; 2 real tests now) | Support scaffolding only (`AbstractIntegrationTest`, `MongoTestContainer`, `RedisTestContainer`) — **zero actual tests** at the first edition. |
 
 > 🔥 **The coverage is inverted relative to risk.** The two modules that run the money-critical rate pipeline — `worker` (0 tests) and `api-server` (4 tests) — are the least tested. The module that records data nobody serves to a customer has 63. `VanceFxRatesCalculator`, the pure static class that decides the published rate and is *the single easiest thing in this codebase to unit-test*, has **no test file at all**.
 
@@ -5138,6 +5200,8 @@ A Gatling load harness also exists, gated behind `-PloadTest` so the Scala toolc
 
 ## 19.1 The branch you check out is not what runs in production
 
+> ✅ **Resolved, and already resolved on 2026-09-01** (🔄 checked 2026-12-21). `origin/master` `f4204424` (PR #314, 2026-08-26) already contained `7ce5b9cf`, and the two trees were identical. The "35 commits ahead" count matches an older `master` (`6c47c797`, 2026-07-31), so the first edition probably compared against a stale local `master`. On 2026-12-21, `origin/pre-prod` has 0 commits that are not on `master`. The `git log master..pre-prod` check below is still a good habit.
+
 `pre-prod` is **35 commits and 63 files ahead of `master`**, and `master` is what deploys. Changed areas: `shared-library/src` (42 files), `api-server/src` (12), `market-rate-service/src` (5), `.github/workflows` (2), `worker/src` (1).
 
 Unreleased on `master` today: the prediction-service integration, the rate-alert shared band config, the rate-intelligence watching-rates and add-widget cards, the LSEG latest-rate endpoints, the newest-end limit truncation fix, the prod-London EKS deploy workflow, the CI test job, and the observability fixes in `f69b5a6a`.
@@ -5149,6 +5213,8 @@ git diff master..pre-prod -- <the file>       # is this file one of them?
 ```
 
 ## 19.2 The legacy daily-alert cron is documented as off but is running in prod
+
+> ✅ **Fixed in code** (🔄 checked 2026-12-21). On `master`, the `@Scheduled` annotations of `AlertCronJobV2` are commented out since `e99161d2` (2026-08-07), and they still are at `cbefcae0`. The first edition's telemetry still showed ~5,338 runs a day per currency through 2026-09-01. Which image prod ran in August is an open question.
 
 `AlertCronJobV2`'s javadoc on `pre-prod` says: *"**Scheduling is switched off.** Rate Intelligence now owns daily rate alerts… A user present in both collections would receive two pushes a day."* The `@Scheduled` annotations are commented out.
 
@@ -5200,6 +5266,8 @@ Consequences:
 
 ## 19.6 Three Datadog service names per service
 
+> 🔄 **Obsolete (2026-12-21):** the Dockerfiles no longer set `DD_SERVICE` or any `DD_*` value, and the OpenMetrics labels are gone (`5d47e0e3`).
+
 | Service | `DD_SERVICE` (Dockerfile) | OpenMetrics namespace | Monitors / APM use |
 |---|---|---|---|
 | api-server | `fx-api` | `fx_api` | **`fx-api-service`** |
@@ -5220,6 +5288,8 @@ Mitigations that do not exist: nothing detects a **format change** distinctly fr
 Finding an id for a new pair: `.claude/skills/find-fx-pair-id/SKILL.md`. Do **not** use set-diff heuristics — see the "Banco Santander red herring" in `multi-diaspora-fx-rearch.md` §7.4.
 
 ## 19.8 goblin-service has no timeout budget
+
+> 🔄 **Partly fixed (2026-12-21):** the new rate-page goblin calls (`GOBLIN_RATE_PAGE`) have a 1 s budget and 0 retries. `GoblinServiceClient`, which `/rate-intelligence` uses, still runs on the shared 15 s default.
 
 `/rate-intelligence` calls goblin-service synchronously on the shared **15-second** `default-rest-template`. Measured p99: **191.54 ms** — the largest single component of the endpoint's 263.77 ms p99, and consistent with the 16.5 s max observed on that endpoint.
 
@@ -5259,6 +5329,8 @@ SonarQube username/password in `api-server/build.gradle`; a `goblin-service.admi
 `RecentFxRatesjob.schedulerSeedFxRatesEveryXMinutes` runs **every 2 hours**; `…EveryXHours` runs **every 10 minutes**. Both write to the collection whose name matches the *other* method. The net data is correct; the names are not. Fixing one without the other silently swaps the resolution of two history series. See [§7.4.1](#741-rate-history-family).
 
 ## 19.14 Deploys skip tests
+
+> 🔄 **2026-12-21:** the `-x test` flag left with the ECS workflows. The EKS builds run shared-lib `build.yaml@main`, and whether it runs tests is not in this repo. `tests.yml` still excludes `:market-rate-service:test`, and it now uses CodeArtifact with `id-token: write`.
 
 Every deploy workflow runs `./gradlew clean build -x test`. The only gate is `tests.yml` on PRs, which **excludes `:market-rate-service:test`** — the module with 63 of the repo's 109 tests. A direct push to `master` deploys untested.
 
@@ -5709,8 +5781,11 @@ Declared in `FeatureFlagName` but **not read by any code on this branch**. Legac
 ```json
 // MoEngage action (via EventQueueManager, monitoring-commons)
 {
-  "action": "<EventConstants.RATE_ALERTS.event | ALL_TIME_HIGH_RATE_ALERT.event | TIME_SENSITIVE_RATE_ALERT.event>",
-  "attributes": { "user_id": "…", "rate": 108.42, "currency": "GBP", "sub_event": "…" }
+  // 🔄 2026-12-21: TARGET_RATE_NEAR / _REACHED / _BREACHED and DAILY_RATE_UPDATE replace RATE_ALERTS
+  "action": "<TARGET_RATE_NEAR | TARGET_RATE_REACHED | TARGET_RATE_BREACHED | DAILY_RATE_UPDATE | ALL_TIME_HIGH_RATE_ALERT.event | TIME_SENSITIVE_RATE_ALERT.event>",
+  // Target and daily alerts (RateAlertSender.java:115-137). Rates are strings with 2 decimals.
+  "attributes": { "user_id": "…", "alert_type": "…", "currency": "GBP", "current_rate": "126.60", "target_rate": "…" }
+  // First edition (RATE_ALERTS): { "user_id": "…", "rate": 108.42, "currency": "GBP", "sub_event": "…" }
 }
 ```
 
@@ -5760,6 +5835,7 @@ Full table in [§8.6](#86-error-taxonomy).
 | Version | Date | Change |
 |---|---|---|
 | 1.0 | 2026-09-01 | Initial version. Code inspected on branch `pre-prod` at `7ce5b9cf`; production telemetry queried from Datadog EU over 2026-08-02 → 2026-09-01. Every metric value carries the query that produced it. |
+| 1.1 | 2026-12-21 | Refresh against `master` @ `cbefcae0` (`7ce5b9cf..cbefcae0`, release PRs #316–#349). EKS-only deploy (§2.5, §15.1, §15.2, §17.1). Datadog agent removed and golden base image (§5.2, §12.6, §12.7, §17.2, §19.6). Rate-alert rebuild: target states, `DAILY_RATE`, peak rule, two new flags (§3, §7.3.2, §7.4.3, §9, §10.7, §12.8, §22.3). Rate page V2 endpoints and IA attributes (§8.2, §8.3). Aurora failover row (§14.1). Test counts (§18.1). §19.1 and §19.2 marked resolved, §19.8 partly fixed. Added §13.14. §13 telemetry was not re-queried. |
 
 ---
 

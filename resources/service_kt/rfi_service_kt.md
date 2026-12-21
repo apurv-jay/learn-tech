@@ -1,7 +1,10 @@
 # rfi-service — Knowledge Transfer
 
 **Service:** `rfi-service` · **Repo:** `Vance-Club/rfi-service` · **Language:** Java 21 / Spring Boot 3.5.12
-**Document written:** 2026-09-01 · **Code state:** branch `pre-prod` @ `c12b34d` · **Telemetry window:** 2026-08-02 → 2026-09-01 (Datadog `env:prod`)
+**Document written:** 2026-09-01 (first edition: branch `pre-prod` @ `c12b34d`) · **Telemetry window:** 2026-08-02 → 2026-09-01 (Datadog `env:prod`)  
+**Last updated:** 2026-12-21 · **Code state:** branch `main` @ `b08f8db` (`b08f8db849fe3b7692cf7db46215c57994e7ea58`, 2026-08-18)
+
+> 🔄 **2026-12-21 refresh.** `main` has no commits after 2026-08-18, and `src/` on `main` is identical to `c12b34d`. So every class, flow, config and timeout fact in this document still holds. What changed is the branch and deploy story. `c12b34d` is fully merged into `main` (#23 on 2026-08-09, #25 on 2026-08-18). `main` now carries the ECS workflow, the `Dockerfile`, both EKS workflows and the Prometheus dependency, so every push to `main` triggers both the ECS and the EKS prod workflow. §5.1, §6, §12.6, §15.2, §17.3, §19.1 and Appendix F are corrected. [§13.12](#1312-performance--metrics--changes-since-2026-09-01) is new. The production figures in §13 were not re-queried. They still describe 2026-08-02 → 2026-09-01.
 
 ---
 
@@ -328,10 +331,10 @@ The one structural idea worth learning is the **strategy pattern**. There are tw
 | Platform | Instances (30d) | CPU limit | Memory limit | JVM heap max | Deployed from | Traffic share (30d) |
 |---|---|---|---|---|---|---|
 | ECS Fargate (`vance-core-prod-london-01-backend-cluster`) | 2 tasks, stable | 1024 (1 vCPU) | 2 GiB | 1.5 GiB (`-Xmx1536m`) | branch `main` via `.github/workflows/rfi-prod.yml` | 2,061,474 hits (`platform:ecs`) |
-| EKS (`vance-core-prod-london-01-application-cluster`) | 1 pod from ~2026-08-08, 2 from ~2026-08-19 | 2 cores | 4 GiB | not reported | branch `main` via `.github/workflows/deploy-rfi-service-eks-prod-london.yml` (file lives only on `pre-prod`) | 1,050,847 hits (`platform:eks`) |
+| EKS (`vance-core-prod-london-01-application-cluster`) | 1 pod from ~2026-08-08, 2 from ~2026-08-19 | 2 cores | 4 GiB | not reported | branch `main` via `.github/workflows/deploy-rfi-service-eks-prod-london.yml` (on `main` since #23, 2026-08-09) | 1,050,847 hits (`platform:eks`) |
 | Untagged (older ECS deploys, before the `platform` tag existed) | — | — | — | — | — | 1,148,624 hits (`platform:N/A`) |
 
-> 🔥 **Incident risk: the service is live on two runtimes simultaneously and the branch that defines the EKS pipeline is not the branch that prod ECS deploys from.** `main` (`2b22df5`, 2026-05-21) still contains the ECS workflow and the `Dockerfile`. `pre-prod` (`c12b34d`, 2026-08-18) deleted both and added the EKS workflows. The two branches have diverged by 9 commits each way. Consequences: (a) a code change merged only to `pre-prod` is running on **neither** prod platform; (b) `pre-prod` has no `Dockerfile`, so a container build from that branch will fail; (c) `main` does not carry the Prometheus/micrometer dependency added in `85237fd`. Resolving this branch split should be treated as the highest-priority piece of operational debt. See [§19.1](#191-the-branch-and-platform-split).
+> 🔥 **Incident risk: the service is live on two runtimes simultaneously.** 🔄 *Updated 2026-12-21:* the branch split in the first edition is resolved. `c12b34d` is an ancestor of `main` (`b08f8db`, 2026-08-18). `main` carries the ECS workflow `rfi-prod.yml`, the `Dockerfile`, both EKS workflows and the micrometer dependency. Both prod workflows trigger on `push` to `main`, so one merge starts an ECS deploy and an EKS deploy. `pre-prod` (`31cf6b4`, 2026-10-09) is 1 commit ahead of `main` (a service manifest, no runtime code) and still has no `Dockerfile`, so a container build from `pre-prod` fails. It is not known whether ECS prod is still meant to be live ([§21](#21-open-questions--needs-verification)). See [§19.1](#191-the-branch-and-platform-split).
 
 **Tech stack.**
 
@@ -464,8 +467,10 @@ rfi-service/
 │   ├── test.md                      18 manual production verification test cases
 │   ├── cleanup.md                   Milestone 2 checklist: what to delete from app-server et al
 │   ├── files.md                     File-by-file inventory vs app-server (partly stale)
-│   └── eventbus-batch-drop-incident.md   Active, unfixed prod defect in eventbus-service — READ THIS
+│   └── eventbus-batch-drop-incident.md   Active, unfixed prod defect in eventbus-service — READ THIS (local only: untracked, not in git)
+├── Dockerfile                                     on `main` only (not on `pre-prod`); used by both prod workflows
 ├── .github/workflows/
+│   ├── rfi-prod.yml                              push to main → ECS eu-west-2 (`main` only)
 │   ├── deploy-rfi-service-eks-prod-london.yml    push to main → EKS eu-west-2
 │   └── deploy-rfi-service-eks-stage-mumbai.yml   push to sandbox → EKS ap-south-1
 └── src/main/
@@ -2583,7 +2588,7 @@ Both feed Datadog APM under `service:rfi-service`. Span types observed: `servlet
 
 The service emits **no custom application metrics**. Everything in [§13](#13-production-behaviour-and-metrics-datadog) is derived from APM trace metrics generated by the agent, plus JVM and container metrics.
 
-`micrometer-registry-prometheus` was added on 2026-08-18 (`85237fd`) and `/actuator/prometheus` is exposed and being scraped ~1.1×/minute (46,805 hits in 30 days). But **none of those metrics reach Datadog** — `search_datadog_metrics(name_filter="rfi_service")` and `(name_filter="http_server_requests", tag_filter="service:rfi-service")` both return nothing service-specific, while peer services (e.g. `fx_market_rate_service.*`) have their full micrometer set ingested. Either the scrape target is a different sink or the Datadog Prometheus check does not include this service.
+`micrometer-registry-prometheus` was added in `85237fd` (authored 2026-08-17; on `pre-prod` and `main` from 2026-08-18) and `/actuator/prometheus` is exposed and being scraped ~1.1×/minute (46,805 hits in 30 days). But **none of those metrics reach Datadog** — `search_datadog_metrics(name_filter="rfi_service")` and `(name_filter="http_server_requests", tag_filter="service:rfi-service")` both return nothing service-specific, while peer services (e.g. `fx_market_rate_service.*`) have their full micrometer set ingested. Either the scrape target is a different sink or the Datadog Prometheus check does not include this service.
 
 > ❓ **Unverified:** what scrapes `/actuator/prometheus` and where those metrics land. `vm_promscrape_*` metrics exist in the org's Datadog, suggesting VictoriaMetrics. See [§21](#21-open-questions--needs-verification).
 
@@ -2658,6 +2663,8 @@ None of these are serialised in any API response (they have no `@JsonProperty` a
 **All figures below come from live Datadog queries against the EU site (`app.datadoghq.eu`), scoped `service:rfi-service, env:prod`.** The exact query string is printed beside every table. Window is **2026-08-02 20:00 UTC → 2026-09-01 16:00 UTC** (30 days) unless a row says otherwise; high-cardinality breakdowns use 7 or 14 days as noted.
 
 Where a metric does not exist, the section says so explicitly and proposes what to add. No number in this section is estimated, and derived numbers are labelled as such.
+
+> 🔄 **2026-12-21:** these figures were not re-queried. `src/` did not change since `c12b34d`, so no code change explains a shift in them. See [§13.12](#1312-performance--metrics--changes-since-2026-09-01) for what did change.
 
 ### 13.1 Traffic profile
 
@@ -3135,6 +3142,24 @@ By 23:00 UTC business traffic has fallen to about 1,100/hour and everything else
 
 **The eventbus batch-drop defect firing.** Completely invisible from this service. Every metric here is green. See [§14.3](#143-the-event-bus-batch-drop-defect).
 
+### 13.12 Performance & Metrics — changes since 2026-09-01
+
+Added 2026-12-21. `src/` on `main` (`b08f8db`) is identical to `c12b34d`. So there is **no performance change in code**: no change to caching, queries, indexes, pools, timeouts, retries or concurrency.
+
+| Item | State at `main` @ `b08f8db` | Source |
+|---|---|---|
+| Prometheus endpoint `/actuator/prometheus` | In `main` builds (ECS and EKS) since #25 on 2026-08-18. Before that it was only on `pre-prod` | `build.gradle:40` `runtimeOnly 'io.micrometer:micrometer-registry-prometheus'` (from `85237fd`) |
+| Custom application metrics | None | `src/` unchanged since `c12b34d` |
+| Datadog agent in the image | `main`'s `Dockerfile` runs `-javaagent:/app/dd-java-agent.jar`. Both prod workflows build from it, so EKS images probably carry the agent too (inferred) | `main:Dockerfile`; EKS workflow `dockerfile_path: Dockerfile` |
+| Dashboards, monitors, SLOs, load tests as code | None in the repo | `git ls-tree -r main` |
+
+**Not found in repo (fill in by hand):** QPS and throughput, p50/p95/p99 latency, error rate, Mongo pool and replica metrics, HPA or ECS autoscaling min/max, load-test and capacity numbers, SLO or SLA targets. The only volume figure in git is on `origin/pre-prod`, not on `main`: `.github/service-metadata.yml` (`31cf6b4`) says "~78 RFIs/day created, ~150 ops verifications/day" and `slos: "None defined yet."`.
+
+**Coming, not on `main` (on `origin/sandbox` as of 2026-12-21):**
+
+- **RFI auto review**, shadow mode, off by default (`rfi.auto-review.enabled` = `RFI_AUTO_REVIEW_ENABLED:false`). It adds endpoints under `/admin/rfi/auto-review`, the collections `rfi_auto_review`, `rfi_auto_review_config` and `rfi_reason_codes`, and an `autoReviewExecutor` (core 2, max 4, queue 200, `AbortPolicy`). It also adds OkHttp clients `kyc` (read 150 s, call 160 s) and `bro` (read 20 s, call 30 s).
+- **Golden base image** (`c4dcd31`, `0ec5d13`): runs as UID 10001 and drops the Datadog agent and all `DD_*` env. When this reaches `main`, the APM-derived figures in this section stop.
+
 ---
 
 ## 14. Failure modes and resilience
@@ -3300,7 +3325,7 @@ push to main  →  self-hosted runner
                    --force-new-deployment
 ```
 
-**Production (EKS, from branch `main`)** — `.github/workflows/deploy-rfi-service-eks-prod-london.yml`, which exists only on `pre-prod`:
+**Production (EKS, from branch `main`)** — `.github/workflows/deploy-rfi-service-eks-prod-london.yml`, on `main` since #23 (`e670ae9`, 2026-08-09):
 
 ```yaml
 uses: Vance-Club/shared-lib/.github/workflows/build.yaml@main
@@ -3312,7 +3337,7 @@ with:
 
 **Stage (EKS Mumbai, from branch `sandbox`)** — same shared workflow with `environment: stage`, `aws_region: ap-south-1`, no `gradle_profile`.
 
-> 🔥 **Read this before you deploy anything.** `main` and `pre-prod` have diverged by 9 commits each way. `main` has the ECS workflow and the `Dockerfile`; `pre-prod` has the EKS workflows and the micrometer dependency but **no Dockerfile**. The EKS prod workflow triggers on `push` to `main`, but it does not exist on `main`. Merging `pre-prod` into `main` would delete the ECS pipeline and the Dockerfile in the same commit that activates the EKS pipeline — and the EKS workflow references `dockerfile_path: Dockerfile`, which would then be gone. **Establish which platform is authoritative and reconcile the branches before the next release.** See [§19.1](#191-the-branch-and-platform-split).
+> 🔥 **Read this before you deploy anything.** 🔄 *Updated 2026-12-21:* the branches are reconciled. `pre-prod` was merged into `main` (#23, #25), and the merge deleted nothing. `main` holds `rfi-prod.yml` (ECS) and `deploy-rfi-service-eks-prod-london.yml` (EKS), and both trigger on `push` to `main`. So one merge to `main` deploys to ECS and to EKS. The EKS workflow builds from `dockerfile_path: Dockerfile`, and `main`'s `Dockerfile` contains the Datadog agent (`-javaagent:/app/dd-java-agent.jar`). EKS images built from `main` therefore probably carry the agent too (inferred). Ask the platform team whether the ECS service is still meant to be live. See [§19.1](#191-the-branch-and-platform-split).
 
 **Rollback**
 
@@ -3751,26 +3776,25 @@ Every property, its meaning, its default, and what changing it does.
 ```mermaid
 flowchart TD
     subgraph branches["Branches"]
-        PP["pre-prod (origin/HEAD)<br/>c12b34d, 2026-08-18<br/>has: EKS workflows, micrometer<br/>MISSING: Dockerfile"]
-        SB["sandbox<br/>9c4d595, 2026-05-15"]
-        MN["main<br/>2b22df5, 2026-05-21<br/>has: ECS workflow, Dockerfile<br/>MISSING: micrometer, EKS workflows"]
+        PP["pre-prod (origin/HEAD)<br/>31cf6b4, 2026-10-09<br/>1 commit ahead of main (service manifest)<br/>MISSING: Dockerfile"]
+        SB["sandbox<br/>16a11b9, 2026-12-07"]
+        MN["main<br/>b08f8db, 2026-08-18<br/>has: ECS workflow, Dockerfile,<br/>EKS workflows, micrometer"]
     end
 
-    PP -->|"PR (9 commits ahead)"| MN
+    PP -->|"PR (1 commit ahead)"| MN
     SB -->|"push"| STG["deploy-rfi-service-eks-stage-mumbai.yml<br/>shared-lib build.yaml@main<br/>environment: stage, ap-south-1"]
     MN -->|"push"| PRODECS["rfi-prod.yml (on main)<br/>gradlew clean build -x test<br/>docker build --build-arg PROFILE=prod<br/>ECR: .../vance-core/prod/london/01/rfi-service<br/>aws ecs update-service --force-new-deployment"]
-    MN -.->|"push — workflow file only on pre-prod"| PRODEKS["deploy-rfi-service-eks-prod-london.yml<br/>shared-lib build.yaml@main<br/>environment: prod, eu-west-2, gradle_profile: prod"]
+    MN -->|"push"| PRODEKS["deploy-rfi-service-eks-prod-london.yml<br/>shared-lib build.yaml@main<br/>environment: prod, eu-west-2, gradle_profile: prod"]
 
     STG --> EKSSTG["EKS vance-core-stage-mumbai-01<br/>namespace rfi-service"]
     PRODECS --> ECSPROD["ECS vance-core-prod-london-01-backend-cluster<br/>service ...-rfi-service-svc, 2 tasks"]
     PRODEKS --> EKSPROD["EKS vance-core-prod-london-01-application-cluster<br/>1-2 pods"]
 
-    style PRODEKS stroke-dasharray: 5 5
 ```
 
-*Figure 17.1 — The pipeline as it actually stands. The dashed edge is the problem: the EKS prod workflow triggers on `push` to `main` but the file only exists on `pre-prod`.*
+*Figure 17.1 — The pipeline at `main` @ `b08f8db` (updated 2026-12-21). One push to `main` triggers both prod pipelines: ECS and EKS.*
 
-**Release cadence:** from git history, roughly one merge to `main` per week during Milestone 1 (`main` last moved 2026-05-21), then activity shifted to `pre-prod` (last commit 2026-08-18). `pre-prod` is `origin/HEAD` — the repository default branch — which means PRs target `pre-prod` by default while prod deploys from `main`.
+**Release cadence:** from git history, roughly one merge to `main` per week during Milestone 1 (to 2026-05-21), then two release merges: #23 on 2026-08-09 and #25 on 2026-08-18. As of 2026-12-21, `main` has not moved since 2026-08-18, and `pre-prod` last moved on 2026-10-09 (`31cf6b4`). `pre-prod` is `origin/HEAD` — the repository default branch — which means PRs target `pre-prod` by default while prod deploys from `main`.
 
 **Migration ordering rules:** there are no database migrations. The only ordering constraint is the cross-service one in `docs/deployment.md:2` — rfi-service must deploy before its callers, and app-server second because it owns the event handlers. That mattered for the original cut-over; for routine releases it does not.
 
@@ -3915,9 +3939,9 @@ The honest list. Ordered roughly by how likely each is to hurt you.
 
 ### 19.1 The branch and platform split
 
-🔥 **The highest-priority operational issue.** Production runs on ECS Fargate *and* EKS simultaneously. `main` (`2b22df5`, 2026-05-21) carries the ECS pipeline and the `Dockerfile`; `pre-prod` (`c12b34d`, 2026-08-18) deleted both and added the EKS pipelines plus the micrometer dependency. The branches have diverged 9 commits each way, and `pre-prod` is `origin/HEAD`.
+🔥 **The highest-priority operational issue.** 🔄 *Updated 2026-12-21:* the branch split is resolved. `c12b34d` is merged into `main` (#23 on 2026-08-09, #25 on 2026-08-18), and the merge deleted nothing. These facts are still true: production runs on ECS Fargate *and* EKS. `pre-prod` has no `Dockerfile`, so a build from `pre-prod` fails. The local `origin/HEAD` points to `pre-prod`, but that ref is set at clone time, so confirm the default branch on GitHub. (The first edition compared against a stale local `main` at `2b22df5`. `origin/main` was already at `b08f8db` on 2026-08-18.)
 
-Consequences: work merged to `pre-prod` runs on neither prod platform; the EKS prod workflow triggers on `push` to `main` but the file is not on `main`; a build from `pre-prod` fails for lack of a `Dockerfile`; `main` lacks the Prometheus endpoint. **Decide which platform is authoritative, reconcile the branches, and fix the default branch.**
+The risk now: `rfi-prod.yml` (ECS) and `deploy-rfi-service-eks-prod-london.yml` (EKS) both trigger on `push` to `main`, so one merge starts two prod deploys. **Decide whether ECS prod is still meant to be live, and remove the pipeline that is not.**
 
 ### 19.2 Expiry is switched off and nobody may realise
 
@@ -4411,7 +4435,7 @@ Field notes: `id` is the HTTP correlation id (or a random UUID if there was no M
 
 | File | Lines | Accuracy | Read it for |
 |---|---:|---|---|
-| `docs/eventbus-batch-drop-incident.md` | 321 | **Accurate and current** | An active production defect that silently drops `rfi.updates` events. **Read first.** |
+| `docs/eventbus-batch-drop-incident.md` (local only: untracked, in no commit on any branch) | 321 | **Accurate** as of 2026-09-01 (not re-checked) | An active production defect that silently drops `rfi.updates` events. **Read first.** |
 | `docs/rfi-api-guide.md` | 1,283 | **Accurate** | Full curl + request/response bodies for all 15 documented endpoints |
 | `docs/test.md` | 707 | **Accurate** | 18 manual production verification cases with commands |
 | `docs/cleanup.md` | 396 | Plan, not yet executed | The Milestone 2 checklist of what to delete from app-server, alphadesk-api and falcon-service |
@@ -4425,6 +4449,7 @@ Field notes: `id` is the HTTP correlation id (or a random UUID if there was no M
 | Version | Date | Author | Notes |
 |---|---|---|---|
 | 1.0 | 2026-09-01 | Knowledge-transfer pass | Written against branch `pre-prod` @ `c12b34d`. All production figures from Datadog `env:prod`, window 2026-08-02 20:00 UTC → 2026-09-01 16:00 UTC (30 days), with 7- and 14-day windows used for high-cardinality breakdowns as noted inline. Prod application logs were not accessible during writing (not in Datadog; AWS prod credentials expired), so all log-line examples come from the stage Quickwit index or from source. **Identifiers in examples are anonymised:** user and beneficiary UUIDs are synthetic, and the service token quoted in §16.3 is redacted (the real 36-character value is in the stage log index — that is the finding). |
+| 1.1 | 2026-12-21 | Refresh pass | Re-based on `main` @ `b08f8db` (2026-08-18). `src/` is identical to `c12b34d`, so flows, data model and config are unchanged. Corrected the branch and deploy story (§5.1, §6, §15.2, §17.3, §19.1): `pre-prod` is merged into `main`, and both prod workflows trigger on push to `main`. Corrected the micrometer date (§12.6). Marked `docs/eventbus-batch-drop-incident.md` as untracked (§6, Appendix F). Added §13.12. §13 telemetry was not re-queried. |
 
 **Maintaining this document:** the parts most likely to go stale are [§13](#13-production-behaviour-and-metrics-datadog) (re-run the queries; they are all printed), [§19](#19-known-issues-tech-debt-and-gotchas) (tick items off as they are fixed) and [§21](#21-open-questions--needs-verification) (move answers into the body). The structural sections — flows, state machines, data model — change only when the code does.
 

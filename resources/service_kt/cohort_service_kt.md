@@ -1,8 +1,18 @@
 # cohort-service — Knowledge Transfer
 
 **Repo:** `github.com/Vance-Club/cohort-service` · **Local path:** `/Users/apple/code/java/cohort-service`
-**Document written:** 2026-09-01 · **Telemetry window:** 30 days ending 2026-09-01 18:00 UTC (7 days where noted)
+**Last updated:** 2026-12-21 · **Code state:** branch `main` @ `79f738a` (`79f738a272b5a6d47fe6b2a4df6a5dc9013b3186`, 2026-12-16)  
+**Document written:** 2026-09-01 (first edition: commit `6a159d7`) · **Telemetry window:** 30 days ending 2026-09-01 18:00 UTC (7 days where noted)
 **Datadog site:** `app.datadoghq.eu` · **Production env tag:** `env:prod` · **Region:** `eu-west-2` (London)
+
+> 🔄 **2026-12-21 refresh** (`6a159d7..79f738a`, 21 merged PRs). The main changes:
+> 1. **ECS is retired.** Both binaries run on EKS only (#154, `README.md:529`). §1, §2.4, §5.1, §15.1, §17.1, §17.3 and §19.4 are updated.
+> 2. **The signup path is now a registry of 8 salted splits** with 18 cohort names and per-group failure handling. See the callout at the top of [§9.3](#93-sqs-external-events-disabled-in-production).
+> 3. **Bulk uploads and bulk deletes no longer publish Kafka events** (#127). See §9.2.
+> 4. **DogStatsD on EKS now uses the UDS socket** (#115). Before this fix, EKS pods lost their custom metrics. A Prometheus endpoint `/cohort-service/metrics` is new. See §12.7 and §13.10.
+> 5. **The evaluator moved to EKS without the tracer fix**, so its traces are probably dropped (§12.6).
+>
+> [§13.12 Performance & Metrics](#1312-performance--metrics--changes-since-2026-09-01) lists every change with its source. The production figures in §13 were not re-queried. They still describe the 30 days to 2026-09-01.
 
 ---
 
@@ -99,9 +109,9 @@ The cohort service is the platform's answer to the question *"which groups does 
 | Item | Value |
 |---|---|
 | Repo | `github.com/Vance-Club/cohort-service` (default branch `pre-prod`; deploy branches `main` → prod, `sandbox` → stage) |
-| Prod ECS cluster | `vance-core-prod-london-01-backend-cluster` (AWS account `383313560245`, `eu-west-2`) |
-| Prod ECS services | `vance-core-prod-london-01-cohort-service-svc`, `vance-core-prod-london-01-cohort-evaluator-service-svc` |
-| Prod EKS | namespace `cohort-service`, deployment `cohort-service` (API binary only) |
+| Prod ECS cluster | 🔄 Retired. The ECS workflows were deleted (#154, AS-12186). `README.md:529`: "The ECS backend clusters these services used to run on no longer exist." |
+| Prod ECS services | 🔄 Retired. They were `…-cohort-service-svc` and `…-cohort-evaluator-service-svc` |
+| Prod EKS | API and evaluator, prod London, through shared-lib `build.yaml` and ArgoCD. API: namespace `cohort-service`, deployment `cohort-service`. The evaluator's namespace and replica count are not in this repo |
 | PagerDuty | `pagerduty-vance-core-prod-london-01-cohort-service` |
 | Slack (P0) | `#core-ex-prod-alerts-p0`; anomaly heads-up → `#anomaly-alerts` |
 | Dashboard | [Cohort Service — Pipeline Health](https://app.datadoghq.eu/dashboard/d9g-zxt-79x) (`d9g-zxt-79x`) |
@@ -183,8 +193,8 @@ Two `main` packages in one Go module:
 
 | Binary | Entry point | Deployed as |
 |---|---|---|
-| `cohort-service` | `cmd/main.go` | ECS service `…-cohort-service-svc` **and** EKS deployment `cohort-service` (both live simultaneously — see §17.1) |
-| `cohort-evaluator` | `cmd/evaluator/main.go` | ECS service `…-cohort-evaluator-service-svc` (1 task) |
+| `cohort-service` | `cmd/main.go` | EKS deployment `cohort-service` (prod London). 🔄 ECS is retired |
+| `cohort-evaluator` | `cmd/evaluator/main.go` | EKS (prod London) since #110 and #154. 🔄 ECS is retired. The replica count is set in manifests outside this repo |
 
 They share `internal/cohort` (the definition cache), `internal/database`, `internal/metrics` and `internal/publisher`. They do **not** share `internal/participation` (API only) or `internal/evaluator` (evaluator only).
 
@@ -332,8 +342,8 @@ flowchart LR
 | **AWS S3** bucket `${s3_bucket_name}`, prefix `bulk-uploads/` | both (API) | AWS SDK v2 | Durably park a CSV so async bulk processing survives the HTTP request | CSV uploads ≥ 1,000 rows fail with 400 `ErrS3NotConfigured`; smaller ones still work | Platform | SDK defaults. No explicit timeout beyond the caller's context. |
 | **AWS SSM Parameter Store** | in | AWS SDK v2 via `go-commons` bootstrap | Non-secret config | Startup falls back to the baked JSON defaults, logging an error. Observed failing in stage (§19.7). | Platform | SDK defaults |
 | **AWS Secrets Manager** prefix `${AWS_SECRETS_MANAGER_NAME}` | in | AWS SDK v2 via `go-commons` bootstrap | DB password, Beacon token, auth token, Kafka SASL creds | Service starts with empty credentials and fails to connect to Postgres → `logger.Fatal` → container restart loop | Platform | SDK defaults |
-| **SQS external-events queue** `${EXTERNAL_EVENTS_SQS_QUEUE_URL}` | in (evaluator) | AWS SDK v2, long poll 20 s, concurrency 2, batch 10 | `user.sign_up` events → signup split cohorts | **Currently disabled in production** — the metric `cohort.external_event.processed` has zero data points in 30 days | Platform | Handled by `go-commons/lib/aws/sqs`; redelivery + DLQ per queue config |
-| **Datadog agent** (`DD_AGENT_HOST`) | out | UDP :8125 (statsd), HTTP/UDS :8126 (traces) | Metrics, traces, profiles | Metrics and traces silently vanish; the service itself is unaffected (`internal/metrics/metrics.go:19-21` returns a no-op client when the address is empty) | Observability | fire-and-forget |
+| **SQS external-events queue** `${EXTERNAL_EVENTS_SQS_QUEUE_URL}` | in (evaluator) | AWS SDK v2, long poll 20 s, concurrency 2, batch 10 | `user.sign_up` events → signup split cohorts | **Disabled in production on 2026-09-01** (zero `cohort.external_event.processed` data points in 30 days). 🔄 *2026-12-21:* the code default is still `false`, but commit messages describe the signup splits as live, so prod has probably enabled it (inferred) | Platform | Handled by `go-commons/lib/aws/sqs`; redelivery + DLQ per queue config |
+| **Datadog agent** (`DD_AGENT_HOST`) | out | UDP :8125 (statsd), HTTP/UDS :8126 (traces) | Metrics, traces, profiles | Metrics and traces silently vanish; the service itself is unaffected (`internal/metrics/metrics.go:46-48` returns a no-op client when both `DD_DOGSTATSD_URL` and `DD_AGENT_HOST` are empty). 🔄 Since #115 (2026-09-25), the statsd address prefers `DD_DOGSTATSD_URL`, the UDS socket on EKS | Observability | fire-and-forget |
 
 
 ---
@@ -356,7 +366,7 @@ Both keep a small copy of the cohort *catalogue* (86 cohorts today) in their own
 | Concurrency model | goroutine-per-HTTP-request (Gin), plus a background cache ticker, plus bounded goroutine fan-out for bulk uploads | one consumer goroutine → dedup timers → semaphore-bounded (50) evaluation goroutines |
 | Measured goroutines (30 d) | avg 87.9, max 122 | avg 141.8, max 651 |
 | Measured heap in use (30 d) | avg 59.1 MB | avg 123.1 MB |
-| Prod instances | 2 ECS Fargate tasks + 2 EKS pods (EKS observed 2→7 during rollouts) | 1 ECS Fargate task |
+| Prod instances | 2026-09-01: 2 ECS Fargate tasks + 2 EKS pods (EKS observed 2→7 during rollouts). 🔄 2026-12-21: EKS only. The pod count is not in this repo | 2026-09-01: 1 ECS Fargate task. 🔄 2026-12-21: EKS only. The replica count is not in this repo |
 | CPU / memory limits | 2048 CPU units (2 vCPU), 4 GiB (both runtimes) | ❓ Unverified — no `ecs.fargate.cpu.limit` series is tagged `service:cohort-evaluator-service` |
 | Measured CPU (30 d, ECS) | avg 1.95 %, max 22.9 % of the 2 vCPU limit | ❓ Unverified |
 | Measured memory (30 d, ECS) | avg 91.6 MB of 4 GiB (2.1 %) | ❓ Unverified |
@@ -1610,6 +1620,8 @@ Normalisation (`internal/evaluator/consumer.go:180-196`): if `event_name` is emp
 
 ### 9.2 Outbound Kafka — `cohort.membership_changed`
 
+> 🔄 **Updated 2026-12-21:** bulk uploads and bulk deletes **no longer publish** `cohort.membership_changed` events. `publishBulkChanges` was deleted in `c52ef1e` (#127). Only single upserts (`publishChange`, `internal/participation/service.go:740-750`) and the evaluator publish now. The two `publishBulkChanges` gotchas below are historical. The bulk mutex is no longer released around a publish, so the `success_count > processed_records` race is gone.
+
 #### What's happening (plain English)
 
 Every time a user's membership in a cohort changes — by hand, in bulk, or by rule — the service shouts about it on a Kafka topic so other systems can react. It is a fire-and-forget announcement: if the shout fails, the database change still stands and nobody retries.
@@ -1676,6 +1688,28 @@ Every time a user's membership in a cohort changes — by hand, in bulk, or by r
 > ⚠️ **Gotcha:** `publishBulkChanges` silently skips the whole batch if the cohort isn't in the local cache (`internal/participation/service.go:757-761`) — which happens for up to 60 s after a cohort is created on a different instance. The database write still lands; only the events are dropped, with a WARN.
 
 ### 9.3 SQS external events (disabled in production)
+
+> 🔄 **Updated 2026-12-21. Read this before the rest of §9.3 and §10.11.**
+>
+> - **Status.** The code default is still `external_events_sqs.enabled=false` (`cmd/evaluator/main.go:233` logs the DISABLED warning). The prod value is not in the repo. Commit messages (`fb220b8`, `06c0f61`, `d1cde73`) describe the signup splits as live and feeding Canvas, app-server and goblin, so prod has probably enabled the consumer (inferred).
+> - **Processor.** `SignupSplitProcessor` and `signup_split.go` are gone. `SignupProcessor` (`internal/evaluator/signup_processor.go`) runs a registry of 8 `SignupAssigner`s (`signup_processor.go:44-53`). Each one is a `bucketedSplit` (`bucketed_split.go`). The processor is registered at `cmd/evaluator/main.go:194`. To add a signup experiment, add a `split_<name>.go` and one entry in `signupAssigners`.
+> - **Bucketing is salted per split:** `crc32(salt + user_id) % 100`. `send_flow` keeps an empty salt, so its users keep their arms. Guards: `TestRegisteredSplitsHaveDistinctSalts`, `TestBucketedSplitRangesTile`.
+> - **Failure handling is per group** (one group per assigner). A missing cohort drops that group, the other groups are written, and the event still errors and goes to the DLQ. An inactive cohort drops the group with a WARN, and the event is acked. If every group is inactive, the outcome is `skipped`. A transient lookup error fails the whole event before any write (`cohort_external_event_handler.go:176-213`).
+> - **Fan-out.** A GB or AE signup resolves up to 9 cohort names, runs one multi-row `BatchUpdate` and publishes up to 9 Kafka events. Other countries resolve 1 name (`reminder_overlay`).
+>
+> **Splits on `main` @ `79f738a`.** 18 cohort names. Each one must exist and be ACTIVE.
+>
+> | Split (salt) | Countries | Arms, by bucket range |
+> |---|---|---|
+> | `rate_prediction` (`prediction:`) | GB | `NEW_PREDICTION_UK_TEST` [0,60), `NEW_PREDICTION_UK_CONTROL` [60,100) |
+> | | AE | `NEW_PREDICTION_UAE_TEST` [0,60), `NEW_PREDICTION_UAE_CONTROL` [60,100) |
+> | `send_flow` (empty) | GB, AE | `SEND_FLOW_V2_ASPORA_PLUS` [0,100) |
+> | `nux_home` (`nux_home:`) | GB, AE | `NUX_HOME_V1_TEST` [0,50), `NUX_HOME_V1_CONTROL` [50,100) |
+> | `rate_page_v2` (`rate_page_v2:`) | GB, AE | `RATE_PAGE_V2_TEST` [0,70), `RATE_PAGE_V2_CONTROL` [70,100) |
+> | `is_ia_v3` (`is_ia_v3:`) | GB, AE | `IS_IA_V3` + `IA_V3_EXP_RATE_SEND_CARD` [0,90), `IA_V3_HOLDOUT` [90,100) |
+> | `transfer_complete_v2` (`transfer_complete_v2:`) | GB, AE | `TRANSFER_COMPLETE_V2_TEST` [0,90), `TRANSFER_COMPLETE_V2_CONTROL` [90,100) |
+> | `reminder_overlay` (`reminder_overlay:`) | all (`*`, including a missing country) | `REMINDER_OVERLAY` [0,90), `REMINDER_OVERLAY_CONTROL` [90,100) |
+> | `gold_aum` (`gold_aum:`) | GB, AE | `GOLD_AUM` [0,80), `GOLD_AUM_CONTROL` [80,100) |
 
 #### What's happening (plain English)
 
@@ -2115,6 +2149,8 @@ RETURNING user_id, cohort_id, is_active, source, metadata,
 
 
 ### 10.4 Bulk upload
+
+> 🔄 **Updated 2026-12-21:** the bulk pipeline no longer publishes Kafka events (`c52ef1e`, #127). Each 500-row batch now does only the DB upsert and the progress UPDATE (`internal/participation/service.go:670-673`). Skip the publish step in the flow below.
 
 *Endpoint 18. 51,656 calls / 30 d. 988,008 records processed. 24,756 COMPLETED, 11 FAILED. p95 68.3 ms.*
 
@@ -2958,6 +2994,8 @@ A UK user completes their first transfer.
 
 ### 10.11 External-event assignment (SQS) — currently disabled
 
+> 🔄 **Updated 2026-12-21:** this flow is no longer one signup split. See the callout at the top of [§9.3](#93-sqs-external-events-disabled-in-production) for the processor registry, the 8 splits, salted bucketing and per-group failure handling. The rest of this section describes the first edition's `SignupSplitProcessor`. Line references to `signup_split.go` no longer resolve.
+
 *Zero production traffic. Code is complete and unit-tested.*
 
 #### What's happening (plain English)
@@ -3439,16 +3477,16 @@ Everything unmapped falls to `default:` → log + `500 {"error":"internal server
 
 * **Tracer:** `dd-trace-go.v1 v1.74.8`, started in both `main`s with `WithService`, `WithEnv`, `WithServiceVersion` (the git SHA) and `WithRuntimeMetrics`.
 * **Agent resolution (API binary):** prefers `DD_TRACE_AGENT_URL` when set, falling back to `DD_AGENT_HOST:DD_TRACE_AGENT_PORT` only when it is empty (`cmd/main.go:61-63`). The comment explains why: on EKS the Datadog admission controller injects a Unix-domain-socket URL, and the node agent is **socket-only with no TCP :8126** — unconditionally forcing `WithAgentAddr` overrides the injected socket and drops every span. This was fixed in commit `e8bc425`.
-* **The evaluator does not have this fix** — `cmd/evaluator/main.go:48` unconditionally sets `WithAgentAddr`. It runs on ECS, where TCP :8126 exists, so it works today. **Moving the evaluator to EKS without porting that fix will silently drop all its traces.**
+* **The evaluator does not have this fix** — `cmd/evaluator/main.go:47` unconditionally sets `WithAgentAddr`. 🔄 *2026-12-21:* the evaluator now runs on EKS (ECS is retired), and the fix is still not ported. Its image bakes `DD_AGENT_HOST=localhost`, so its traces are probably dropped unless the pod spec overrides the address (inferred). Monitors 113991116 and 106268050 depend on these traces.
 * **Instrumented layers:** Gin (`gintrace.Middleware`), pgx (`pgxtrace.NewPoolWithConfig` on both pools), outbound HTTP (`httptrace.WrapClient` with a resource namer of `METHOD + sourceName` → `GET beacon`, `POST beacon_pinot`), sarama consume.
 * **Custom spans:** `cohort.evaluator.evaluate_user` (tags `cohort.user_id`, `cohort.tables`, `cohort.matched_count`, `cohort.outcome`), `cohort.evaluator.batch_upsert` (`SpanTypeSQL`, tags `cohort.user_id`, `cohort.result_count`, `cohort.rows_affected`), `cohort.evaluator.publish_changes` (`SpanTypeMessageProducer`, tag `cohort.event_count`).
-* **Profiler:** CPU, heap, goroutine, mutex and block profiles when `DD_PROFILING_ENABLED=true` (set in both Dockerfiles). Non-fatal on failure.
+* **Profiler:** CPU, heap, goroutine, mutex and block profiles when `DD_PROFILING_ENABLED=true`. 🔄 *2026-12-21:* only `Dockerfile-evaluator-new` sets it. The API `Dockerfile` sets no `DD_*`, so the API profiler depends on the pod spec. Non-fatal on failure.
 
 > ⚠️ **Gotcha:** the span tag `cohort.user_id` puts a user identifier into APM. It is not a direct identifier (it is an internal UUID), but it does make traces user-attributable. See §16.3.
 
 ### 12.7 Metrics emission
 
-Everything goes through `internal/metrics/metrics.go`, one method per metric, DogStatsD namespace `cohort.`, global tag `env:<DD_ENV>`. The client is nil-safe and returns a no-op when `DD_AGENT_HOST` is unset, so local development needs no agent.
+Everything goes through `internal/metrics/metrics.go`, one method per metric, DogStatsD namespace `cohort.`, global tag `env:<DD_ENV>`. The client is nil-safe and returns a no-op when both `DD_DOGSTATSD_URL` and `DD_AGENT_HOST` are unset, so local development needs no agent. 🔄 Since #115 (`ad5e7db`, 2026-09-25), `metrics.AddrFromEnv()` (`internal/metrics/metrics.go:29-42`) prefers `DD_DOGSTATSD_URL` (the UDS socket on EKS), then `DD_AGENT_HOST:DD_DOGSTATSD_PORT` (default 8125). Before this fix, every EKS pod sent its custom metrics to `localhost:8125`, where they were dropped.
 
 Full inventory in §13.7. **Read §13.10 before trusting any counter's absolute value.**
 
@@ -3505,6 +3543,8 @@ Neither applies. The service handles no user-facing text and no monetary amounts
 ## 13. Production behaviour & metrics (Datadog)
 
 All figures below are from live queries against `app.datadoghq.eu`, `env:prod`, over **30 days ending 2026-09-01 18:00 UTC** unless stated. The exact query is recorded with each table.
+
+> 🔄 **2026-12-21:** these figures were not re-queried. Three changes since then affect them: ECS is retired (every `platform:ecs` series stops), EKS pods now deliver DogStatsD metrics (#115), and bulk writes no longer publish. See [§13.12](#1312-performance--metrics--changes-since-2026-09-01).
 
 ### 13.1 Traffic profile
 
@@ -3879,6 +3919,8 @@ Nineteen monitors mention "cohort"; **eleven** are owned by this service (the ot
 
 ### 13.10 ⚠️ Read this before trusting any DogStatsD counter
 
+> 🔄 **2026-12-21:** `ad5e7db` (#115, on `main` 2026-09-25) found that every EKS pod sent DogStatsD metrics to `localhost:8125`, where they were dropped. On 2026-09-01 EKS served part of the API traffic, so this may explain part of the ~2× under-count below (inferred). Measure the ratio again before you trust it.
+
 This is the most important measurement caveat in the document.
 
 **The observation.** Three independent checks, all over the same 30-day window:
@@ -3936,6 +3978,24 @@ Meanwhile the evaluator's counters are **accurate**:
 
 The common thread: **three of the four are invisible to conventional error-rate and latency alerting.** That is the entire reason the observability remediation work (`docs/operational-review-remediation-plan.md`) exists, and it is the single most important thing to internalise about operating this service.
 
+
+### 13.12 Performance & Metrics — changes since 2026-09-01
+
+Added 2026-12-21. Compares `6a159d7` (first edition) with `main` @ `79f738a`. Nothing changed in `migrations/`, `pkg/`, `internal/{database,cohort,composite,publisher}`, `configs/evaluator.json` or `go.mod`. So pool sizes, timeouts, retries, cache TTLs and rate limits are the same as in the first edition.
+
+| Change | Effect | Status | Source |
+|---|---|---|---|
+| Bulk upload and bulk delete stop publishing to Kafka | Each 500-row batch does only the DB upsert and the progress UPDATE. The mutex is no longer released around a publish | Confirmed | `c52ef1e` (#127); `internal/participation/service.go:670-673` |
+| Signup fan-out grew | A GB or AE `user.sign_up` resolves up to 9 cohort names, runs one multi-row `BatchUpdate` and publishes up to 9 events. Other countries resolve 1 name | Confirmed in code. No throughput figure in repo | `signup_processor.go:44-53`; `cohort_external_event_handler.go:235-283` |
+| Archived or missing arm cohort | Not in the ACTIVE-only cache, so every signup does a DB `FindByName` for it and counts `cohort.definition.cache.miss` | Inferred from code | `internal/cohort/service.go:90-101` |
+| DogStatsD address | Prefers `DD_DOGSTATSD_URL` (UDS), then `DD_AGENT_HOST:DD_DOGSTATSD_PORT` (default 8125), else no-op. Before the fix, EKS pods lost their custom metrics | Confirmed | `ad5e7db` (#115, 2026-09-25); `internal/metrics/metrics.go:29-42` |
+| Prometheus endpoint | `GET /cohort-service/metrics`, unauthenticated: `http_requests_total`, `http_request_duration_seconds`, Go runtime metrics. The commit says VictoriaMetrics scrapes it on EKS. Only `configs/config.json` enables it | Confirmed in config. The route is registered in go-commons | `c075f26`; `configs/config.json:41-44` |
+| `cohort.external_event.processed` meaning | `cohort_lookup_error` can follow a partial write. `skipped` also means "every group was inactive". A `user.sign_up` is never out of scope now, because `reminder_overlay` covers every country | Confirmed | `cohort_external_event_handler.go:176-213` |
+| Datadog env in images | The API `Dockerfile` bakes no `DD_*`, and the EKS API workflow passes no `DD_VERSION`. The APM `version` tag and the API profiler depend on the pod spec | Files confirmed. Effect inferred | `b7230ab`; `Dockerfile` |
+| Monitors and dashboards as code | No change since 2026-08-05. No file watches `external_event` or SQS | Confirmed | `observability/` |
+| Tests | 341 test functions in 33 files (293 in 26 at the first edition). No load tests | Confirmed | `git grep '^func Test'` |
+
+**Not found in repo (fill in by hand):** `user.sign_up` rate, `cohort.external_event.processed` by outcome, DLQ depth and per-arm assignment counts. EKS pod counts, CPU and memory limits and HPA min/max for both binaries (these replace the ECS rows in §5.1 and §13.6). Values from the new Prometheus endpoint. Whether the ~0.5 counter ratio in §13.10 still holds after the UDS fix. Bulk-upload duration after the publish removal.
 
 ---
 
@@ -4025,6 +4085,8 @@ flowchart TD
 Written to be usable at 3 am. Commands are copy-pasteable; substitute the obvious placeholders.
 
 ### 15.1 Deploy and roll back
+
+> 🔄 **Updated 2026-12-21:** ECS is retired. A push to `main` now runs 3 prod deploys: `deploy-cohort-service-eks-prod-london.yml` and `deploy-cohort-evaluator-service-eks-prod-london.yml` (both shared-lib `build.yaml`, rolled out by ArgoCD) and `deploy-cohort-ssfb-prod.yaml`. The ECS deploy and rollback commands below no longer apply. The EKS rollback path is defined outside this repo (k8s-manifests and ArgoCD).
 
 **Deploy** is push-to-branch. There is no manual gate.
 
@@ -4418,9 +4480,9 @@ Covered in §8.2. The short version, restated because it matters:
 | Beacon auth token | Secrets Manager | `${BEACON_AUTH_TOKEN}` |
 | Service auth token | Secrets Manager | `${AUTH_SERVICE_TOKEN}` |
 | Kafka SASL username/password | Secrets Manager | `kafka.sasl.username` / `.password`, `producer.sasl.*` |
-| GitHub packages token | GitHub Actions secret `PACKAGES_TOKEN` | build-time only, for private Go modules |
+| GitHub access for private Go modules and manifests | GitHub App `K8S_MANIFESTS_APP_ID` / `K8S_MANIFESTS_APP_PRIVATE_KEY` (🔄 replaced `PACKAGES_TOKEN` in #154) | build and deploy time |
 | SSFB AWS keys | GitHub Actions secrets `SHIVALIK_*_AWS_ACCESS_KEY_ID` / `_SECRET` | deploy-time |
-| ArgoCD repo PAT + GitHub App key | GitHub Actions secrets | deploy-time |
+| SSFB ArgoCD access | GitHub App `SHIVALIK_ARGOCD_GITHUB_APP_ID` / `_PRIVATE_KEY` (🔄 replaced the ArgoCD PAT in #154) | deploy-time |
 
 Loading is via `go-commons` `bootstrap.Initialize()`, which layers Secrets Manager and SSM providers under Viper and expands `${VAR}` in the JSON before parsing.
 
@@ -4523,12 +4585,12 @@ The SSFB/Shivalik deployment is a separate legal entity's infrastructure. Data d
 |---|---|---|---|---|---|
 | **Local** | — | — | `docker-compose` (Postgres 16 + API binary) | unset (metrics no-op) | Only migration 001 auto-applies |
 | **Stage (vance-core)** | 878097483768 | `ap-south-1` (Mumbai) | ECS `vance-core-stage-mumbai-01-*` **and** EKS | `stage` | ⚠️ **No cohort telemetry reaches this Datadog org** — `cohort.read.count{env:stage}` and `trace.http.request{service:cohort-service,env:stage}` both return no data over 30 days |
-| **Prod (vance-core)** | 383313560245 | `eu-west-2` (London) | ECS (2 API tasks + 1 evaluator task) **and** EKS (2 API pods) — **simultaneously** | `prod` | The subject of this document |
+| **Prod (vance-core)** | 383313560245 | `eu-west-2` (London) | 🔄 EKS only (API and evaluator). ECS is retired. On 2026-09-01: ECS (2 API tasks + 1 evaluator task) **and** EKS (2 API pods) | `prod` | The subject of this document |
 | **SSFB stage** | Shivalik's account | `ap-south-1` | EKS via ArgoCD | ❓ | `configs/shivalik-config.json`, **auth disabled** |
 | **SSFB prod** | Shivalik's account | `ap-south-1` | EKS via ArgoCD | ❓ | Same config, ECR repo `aspora-prod-cohort-svc` |
 | **Ephemeral PR** | supplied by Simba | derived from the ECR URI | ECS/EKS | ❓ | `build-ephemeral.yaml`, tag `pr-<n>-<sha8>` |
 
-> 🔥 **The most surprising operational fact in this document: cohort-service runs on ECS Fargate *and* EKS at the same time, in production, both serving live traffic.** Confirmed by telemetry: 34.6 M requests tagged `platform:ecs` and 22.9 M with no platform tag (EKS) over 30 days, with 2 ECS tasks and 2 EKS pods concurrently. This is a **migration in progress** — commit `9ef56dc` added the EKS workflow, and `bbe1dd1` added the `kafka.enabled` toggle specifically "to disable the cohort-evaluator consumer for EKS migration". Both platforms are fed by the same load balancer path and the same database. Whoever is on call needs to know that "restart the service" means two different things.
+> 🔄 **Resolved by 2026-12-21:** ECS is retired. The ECS workflows were deleted (#154, AS-12186), and `README.md:529` says "The ECS backend clusters these services used to run on no longer exist." Both binaries run on EKS only. *First edition (2026-09-01):* cohort-service ran on ECS Fargate and EKS at the same time in production, and both served live traffic (34.6 M requests tagged `platform:ecs` and 22.9 M untagged over 30 days).
 
 **Config differences that actually matter**
 
@@ -4620,6 +4682,8 @@ The SSFB/Shivalik deployment is a separate legal entity's infrastructure. Data d
 
 ### 17.3 CI/CD pipeline
 
+> 🔄 **Updated 2026-12-21:** the ECS workflows in the diagram below are deleted. On push to `main`, prod deploys through `deploy-cohort-service-eks-prod-london.yml` and `deploy-cohort-evaluator-service-eks-prod-london.yml` (shared-lib `build.yaml`, `go_version: "1.25"`, evaluator with `cgo_enabled: "1"`) and `deploy-cohort-ssfb-prod.yaml`. Stage EKS workflows exist only on `sandbox`. Runners are `infra-arc-runner-amd64`. The API image is `golden-base-images/go-runtime:1.26` (distroless, nonroot UID 65532, no shell). The evaluator image is `go-runtime:1.26-cgo` from `Dockerfile-evaluator-new` (`Dockerfile.evaluator` is deleted). It copies in `/bin/true` for the exec probes. Both Dockerfiles copy a binary built on the runner. `go.mod` is `go 1.25.0`. There is still no `go test` step.
+
 ```mermaid
 flowchart TD
     PR["Pull request"] -->|workflow_dispatch from Simba| EPH["build-ephemeral.yaml<br/>go build → docker → ECR pr-N-sha8"]
@@ -4664,7 +4728,7 @@ See §7.9. The rules restated for deployment:
 
 ### 18.1 Layout and volume
 
-**293 test functions** across 26 files. All unit tests; **no integration tests, no contract tests, no load tests** are present in the repo (`docs/cohort-evaluator-trd.md:1441-1461` describes both, as a plan).
+**341 test functions** across 33 files (🔄 2026-12-21; 293 in 26 files at the first edition, which the per-file table below still shows). All unit tests; **no integration tests, no contract tests, no load tests** are present in the repo (`docs/cohort-evaluator-trd.md:1441-1461` describes both, as a plan).
 
 | Package | File | Tests | What it covers |
 |---|---|---|---|
@@ -4800,7 +4864,7 @@ GROUP BY 1,2 ORDER BY 3 DESC;
 
 ### 19.4 The evaluator must stay at one instance, and nothing enforces it
 
-The dedup buffer is per-process. Two instances = two independent 5-second windows = up to 2× the Beacon fetches for the same user. There is no lock, no leader election, no config assertion, and no alert. The ECS service's desired count is the only thing holding the invariant, and it is not documented anywhere except here and a comment about scaling in `docs/cohort-evaluator-trd.md:1314`.
+The dedup buffer is per-process. Two instances = two independent 5-second windows = up to 2× the Beacon fetches for the same user. There is no lock, no leader election, no config assertion, and no alert. The ECS service's desired count was the only thing holding the invariant (🔄 *2026-12-21:* the evaluator now runs on EKS, so the k8s replica count, set in manifests outside this repo, holds it), and it is not documented anywhere except here and a comment about scaling in `docs/cohort-evaluator-trd.md:1314`.
 
 **Related:** the dedup timer has **no maximum wait**. `timer.Reset(5s)` on every event means a user with a steady 4-second event cadence is never evaluated. Invisible.
 
@@ -4841,8 +4905,8 @@ Three separate problems: the stage IAM role lacks SSM read permission (so stage 
 
 * **Both Datadog tracer major versions** are in `go.mod`: `dd-trace-go.v1 v1.74.8` (for `tracer.Start` and the profiler) and `dd-trace-go/v2 v2.3.0` contribs (sarama, pgx, net/http). They coexist today; a version bump on either could break span parenting.
 * **OpenTelemetry is also configured** (`otel.enabled: true`, `metrics_enabled: true`, endpoint `localhost:4317`) alongside Datadog. Stage logs show `Both "OTEL_SERVICE_NAME" and "DD_SERVICE" are set, using DD_SERVICE` and `Both "OTEL_METRICS_EXPORTER" and "DD_RUNTIME_METRICS_ENABLED" are set, using DD_RUNTIME_METRICS_ENABLED=false`. Two telemetry stacks are half-wired and quietly fighting.
-* **`DD_SERVICE` mismatch:** `Dockerfile.evaluator` sets `DD_SERVICE="cohort-evaluator"`, but every monitor and every metric series uses `service:cohort-evaluator-service`. The orchestrator must be overriding it. Any query written against `cohort-evaluator` returns nothing.
-* **The evaluator lacks the `DD_TRACE_AGENT_URL` fix** that the API binary has (§12.6). Moving it to EKS without porting `cmd/main.go:61-63` will silently drop every trace.
+* **`DD_SERVICE` mismatch:** `Dockerfile.evaluator` (🔄 now `Dockerfile-evaluator-new`) sets `DD_SERVICE="cohort-evaluator"`, but every monitor and every metric series uses `service:cohort-evaluator-service`. The orchestrator must be overriding it. Any query written against `cohort-evaluator` returns nothing.
+* **The evaluator lacks the `DD_TRACE_AGENT_URL` fix** that the API binary has (§12.6). Moving it to EKS without porting `cmd/main.go:61-63` will silently drop every trace. 🔄 *2026-12-21:* the move happened without the fix, so evaluator traces are probably being dropped (inferred; §12.6).
 * **DogStatsD counters under-report ~2×** (§13.10). The single highest-value observability fix available.
 * **Production logs are not in Datadog** (§12.5). Verify where they are before your first on-call.
 
@@ -5301,3 +5365,4 @@ avg:runtime.go.mem_stats.heap_inuse{service:…,env:prod}
 | Date | Change |
 |---|---|
 | 2026-09-01 | First edition. Written from a full read of the repository at commit `6a159d7` (branch `ft/signup-cohort-split`) plus live Datadog queries over the 30 days ending 2026-09-01 18:00 UTC. Every metric figure is a real query result; queries are recorded in Appendix E. Gaps and inferences are marked ⚠️ / ❓ throughout and collected in §21. |
+| 2026-12-21 | Refresh against `main` @ `79f738a` (`6a159d7..79f738a`, 21 merged PRs, #103–#158). ECS retired (§1, §2.4, §5.1, §15.1, §17.1, §17.3, §19.4). The signup registry with 8 salted splits and per-group failure handling (§9.3, §10.11). Bulk writes stop publishing (§9.2, §10.4). DogStatsD UDS fix and Prometheus endpoint (§4.2, §12.7, §13.10). Evaluator tracer on EKS (§12.6, §19.9). GitHub App tokens (§16.2). Test count (§18.1). Added §13.12. §13 telemetry was not re-queried. |

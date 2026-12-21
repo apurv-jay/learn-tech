@@ -3,7 +3,18 @@
 > **Service:** `canvas` (deployed and traced as `canvas-service`)
 > **Repo:** `/Users/apple/code/java/canvas` — GitHub `Vance-Club/canvas`
 > **Written:** 2026-09-01 · **Production figures pulled:** 2026-09-01 (Datadog, site `datadoghq.eu`)
+> **Last updated:** 2026-12-21 · **Code state:** branch `master` @ `5a40fac1` (`5a40fac1dddd33d94ccb766963b45c74eeef0e67`, 2026-12-16). First edition: `master` @ `cffedd26`.
 > **Audience:** a new joiner on day one, with or without repo access.
+
+> 🔄 **2026-12-21 refresh** (`cffedd26..5a40fac1`: 31 merged PRs, #348–#457, 911 files changed). Read these first:
+> 1. **MySQL → PostgreSQL (Aurora)** (#438). Upserts use `ON CONFLICT … DO UPDATE`. Config keys are `.POSTGRES_DB_HOST` and `.POSTGRES_DB_NAME` (§4, §7.1, §17.3).
+> 2. **Config is the only widget path.** The per-user config-engine flag, `AdminConfigEngineController`, `CODE_ONLY` mode and the Java WRT/WUIT classes are deleted (#427, #430). §2, §5, §10.1 and §12.6 are updated.
+> 3. **Circuit breakers on 15 HTTP clients**, all in `METRICS_ONLY` mode: they count but never block. The Redis breaker now opens for 30 s, not 5 min (#431, §12.12).
+> 4. **Overlays** are a new subsystem, off by default (`.OVERLAY_ENABLED:false`), with a public interactions endpoint and 18 admin endpoints (§8).
+> 5. **Java 25, Spring Boot 3.5.16, golden base image, no Datadog agent** (#414, #446). The APM figures in §13 may have no data after 2026-11-10. Only the EKS deploy workflows remain (#436).
+> 6. Three §19.1 findings are fixed: `/test/skeletons/**` is deleted, `POST /api/v1/attributes/query` exists only in stg and local, and only one prod pipeline remains.
+>
+> [§13.12 Performance & Metrics](#1312-performance--metrics--changes-since-2026-09-01) lists every change with its source. The production figures in §13 were not re-queried.
 
 ---
 
@@ -94,7 +105,7 @@ The **home screen, the bottom navigation bar, and the promo/interstitial screens
 |---|---|---|
 | 1 | **Compose a screen** — resolve layout → evaluate rules → fetch data → assemble a component tree | [§10.1](#101-flow-post-apiv1screensquery--generate-a-screen) |
 | 2 | **Serve the navigation bar** — resolve which set of bottom tabs a user gets | [§10.3](#103-flow-get-apiv1navbar--resolve-the-bottom-navigation-bar) |
-| 3 | **Be the config plane for all of the above** — ~90 admin endpoints that let operators register layouts, widget rules, widget templates, attributes, assets, cohorts, events and version gates without a deploy | [§8.2](#82-admin-api) |
+| 3 | **Be the config plane for all of the above** — ~108 admin endpoints (🔄 ~90 at the first edition) that let operators register layouts, widget rules, widget templates, attributes, assets, cohorts, events and version gates without a deploy | [§8.2](#82-admin-api) |
 
 ### What Canvas explicitly does **not** do
 
@@ -152,10 +163,10 @@ The in-repo `documentation/TRD.md` tracks three generations:
 | Generation | Shape | Status |
 |---|---|---|
 | **V0 Foundation** | Skeleton rows → `IWidgetGenerator` Java class per widget → widget. Single-phase attribute fetch. No filtering. | Superseded |
-| **V0 Final** | Skeleton rows → `IWidgetRuleTemplate` (WRT, "which") → `IWidgetUiTemplate` (WUIT, "how") → widget. Two-phase fetch. WRT can return `null` to hide a widget. Still Java classes. | Shipped; still the fallback path |
-| **V1 / "platformisation"** | The same WRT/WUIT interfaces, but backed by **JSON config rows in MySQL** interpreted by a small DSL engine, instead of Java classes. | Shipped and rolling out behind a per-user feature flag (`canvas.platformisation.config_engine`) |
+| **V0 Final** | Skeleton rows → `IWidgetRuleTemplate` (WRT, "which") → `IWidgetUiTemplate` (WUIT, "how") → widget. Two-phase fetch. WRT can return `null` to hide a widget. Still Java classes. | 🔄 Java classes deleted in #430 (2026-12-02) |
+| **V1 / "platformisation"** | The same WRT/WUIT interfaces, but backed by **JSON config rows in MySQL** interpreted by a small DSL engine, instead of Java classes. | 🔄 The only path for every user since #427 (2026-12-01). The flag is removed |
 
-The current codebase runs **both** generations side by side. Which one serves a given user is decided per request by `ConfigEngineFeatureFlagService.isEligible(userId)` — see [§12.6](#126-the-config-engine-feature-flag-the-most-important-knob-in-the-service).
+🔄 *Updated 2026-12-21:* the codebase now runs **only** the config generation. #427 (`aa702ee3`) removed the per-user switch (`ConfigEngineFeatureFlagService`, `AdminConfigEngineController`, `CODE_ONLY`). #430 (`13f35dc7`, `3a596673`) deleted the Java widget classes: `widget_generators/` went from 294 to 26 files, and only the `ConfigBased*` adapters and 2 abstract classes are left. To roll back a bad config, activate an older version. Do not deactivate it (`CLAUDE.md`). *First edition:* both generations ran side by side, chosen per request by `ConfigEngineFeatureFlagService.isEligible(userId)`.
 
 ---
 
@@ -212,7 +223,7 @@ Assume zero prior context. Alphabetical.
 
 #### What's happening (plain English)
 
-The mobile app never talks to Canvas directly. It talks to Kong, the company's API gateway, which checks the user's login token and then forwards the request to Canvas with a handful of extra headers describing who the user is. Canvas then turns around and calls fourteen other internal services to collect the data it needs — the FX service for today's rate, the rewards service for the user's points balance, the workflow service for their KYC state, and eleven more, all listed in the dependency table below. It reads and writes its own small MySQL database (which holds the *configuration* of screens, not user data), uses a shared Redis for caching, listens on two SQS queues, publishes to Kafka, and writes to Firestore to poke the app when something changes.
+The mobile app never talks to Canvas directly. It talks to Kong, the company's API gateway, which checks the user's login token and then forwards the request to Canvas with a handful of extra headers describing who the user is. Canvas then turns around and calls fourteen other internal services (🔄 sixteen since 2026-12: canopy-service and midas are new, and FeatureLab is needed at startup) to collect the data it needs — the FX service for today's rate, the rewards service for the user's points balance, the workflow service for their KYC state, and eleven more, all listed in the dependency table below. It reads and writes its own small MySQL database (which holds the *configuration* of screens, not user data), uses a shared Redis for caching, listens on two SQS queues, publishes to Kafka, and writes to Firestore to poke the app when something changes.
 
 #### How it works in code
 
@@ -236,7 +247,7 @@ flowchart LR
         CV["Canvas"]
     end
     subgraph stores["Canvas-owned + shared stores"]
-        MYSQL[("MySQL<br/>16 config tables")]
+        MYSQL[("PostgreSQL (Aurora)<br/>16 config tables + 4 overlay tables")]
         REDIS[("Redis / ElastiCache<br/>attribute cache + dedupe + pubsub")]
     end
     subgraph queues["Messaging"]
@@ -305,18 +316,21 @@ Volumes and latencies below are real production measurements over the **last 7 d
 | **goblin-service** | outbound | IA `POST /goblin-service/admin/ia/v1/query` | Pricing, competitor rates, guarantees, remittance history | 30,451 | 71.88 ms | 207.49 ms | 452.64 ms | 112 | FX/pricing cards drop out. Second-slowest dependency. |
 | **prediction-service** | outbound | REST `GET /prediction/api/v1/me/contests` | Rate-prediction contest card | 22,390 | 9.92 ms | 22.09 ms | 50.15 ms | 5 | Prediction card falls back to the FX rates card (by design) |
 | **reward-service** | outbound | IA `POST /reward/admin/ia/v1/query` | Referrals, offers, Aspora Cash, membership | 21,583 | 89.57 ms | 169.88 ms | 363.25 ms | **136** | Rewards cards drop out. Highest timeout count. |
-| **app-server** | outbound | IA `POST /admin/ia/v1/query` | Active transfers, campaigns, free-transfer balance | 19,633 | 39.45 ms | 139.08 ms | 269.10 ms | 91 | Transfer-status cards drop out |
+| **app-server** | outbound | IA `POST /admin/ia/v1/query` | Active transfers, campaigns (🔄 free-transfer balance moved to midas) | 19,633 | 39.45 ms | 139.08 ms | 269.10 ms | 91 | Transfer-status cards drop out |
 | **cohort-service** | outbound | REST `GET /cohort-service/api/v1/users/{id}/cohorts` | Raw cohort signals — **feeds layout resolution** | 17,869 | 3.24 ms | 5.67 ms | 18.08 ms | 0 | 🔥 user resolves to no cohorts → falls back to the `DEFAULT` layout for everyone |
 | **verification-service** | outbound | IA `POST /verification-service/admin/ia/v1/query` | KYC status | 14,019 | 8.46 ms | 20.39 ms | 57.69 ms | 9 | KYC nudge cards drop out |
 | **fx-api-service** | outbound | IA `POST /fx-api-service/admin/ia/v1/query` | Live rate, historical summary, rate alerts | 5,421 | 8.13 ms | 17.03 ms | 33.62 ms | 2 | FX rate card drops out |
 | **user-vault** | outbound | IA `POST /user-vault/admin/ia/v1/query` | User vault attributes | 4,589 | 7.96 ms | 20.80 ms | 48.18 ms | 0 | Dependent cards drop out |
 | **workflow-op** | outbound | IA `POST /workflow-op/admin/ia/v1/query` | NRI onboarding workflow state | 2,360 | 8.46 ms | 21.22 ms | 35.70 ms | 0 | NRI onboarding cards drop out |
 | **wealth-service** | outbound | IA `POST /wealth/v1/admin/ia/v1/query` | Gold portfolio | 2,350 | **480.63 ms** | **1799.29 ms** | **2333.58 ms** | 2 | 🔥 Slowest dependency by an order of magnitude — see [§14.3](#143-the-wealth-service-latency-problem) |
-| **beneficiary-service** | outbound | IA `POST /beneficiary-service/admin/ia/v1/query` | Recipient info | 741 | 8.80 ms | 24.41 ms | 34.99 ms | 0 | `recipients_info` degrades; config defaults it to empty host so it fails soft |
+| **beneficiary-service** | outbound | IA `POST /beneficiary-service/admin/ia/v1/query` | Recipient info | 741 | 8.80 ms | 24.41 ms | 34.99 ms | 0 | `recipients_info` degrades. 🔄 The empty-host default no longer fails soft: per the `application.yml` comments the URL must be set, and in stg and prod an empty breaker URL stops startup |
 | **cohort-service (resolve)** | outbound | REST `GET .../composite-cohorts/resolve` | Promo screen winner | 587 | 5.67 ms | 9.54 ms | 13.94 ms | 0 | Promo screen serves its navigation fallback |
 | **users-service** | outbound | IA | Diaspora-country fallback (`user_details`) | ❓ not separable in span data — shares an ALB resource path with others | — | — | — | — | Diaspora country stays blank → default `IN` applies |
 | **minipit** | outbound | IA `POST /minis/admin/ia/v1/query` | Centhealth lead details | ❓ not separately visible in 7d spans | — | — | — | — | One card drops out |
-| **MySQL** (`vance-core-prod-london-01-common-mysql-1`) | outbound | JDBC/JDBI | All config tables + engagement counters | 129,794 query spans | ~0.9 ms | ~1.9 ms | ~2.1 ms | 0 | 🔥 Total outage after L1 caches expire (30 min) |
+| **canopy-service** (🔄 new) | outbound | IA `/canopy/v1/admin` | `banking_onboarding_status` | not measured | — | — | — | — | Banking-onboarding cards drop out (inferred). Has a circuit breaker |
+| **midas** (🔄 new) | outbound | REST `GET /midas/internal/api/v1/users/{id}/wallets/FREE_TRANSFER` | `free_transfer_balance`, `free_transfer_expiry_info` (always wins over app-server) | not measured | — | — | — | — | Free-transfer cards degrade (inferred). **No circuit breaker** |
+| **FeatureLab** (🔄 new) | outbound | HTTP | Runtime mode of each circuit breaker (`cb.<breaker>.mode`) | not measured | — | — | — | — | Needed at startup (`.FEATURELAB_SERVICE_URL`) |
+| **PostgreSQL** (🔄 Aurora since #438. The figures in this row describe the earlier MySQL `vance-core-prod-london-01-common-mysql-1`) | outbound | JDBC/JDBI | All config tables + engagement counters | 129,794 query spans | ~0.9 ms | ~1.9 ms | ~2.1 ms | 0 | 🔥 Total outage after L1 caches expire (30 min) |
 | **Redis / ElastiCache** (`vance-core-prod-london-01-common-cache-1`) | outbound | RESP | Attribute cache, impression dedupe, L1 eviction pub/sub | 509,107 query spans | ~1.1 ms | ~1.7 ms | ~2.8 ms | 0 | Degraded: every attribute becomes a live fetch (fail-open) |
 | **SQS × 2** | both | AWS SDK | External-event invalidation; impression ingest | 37,993 `aws.http` spans | — | — | — | 0 DLQ | Cache staleness grows; impressions stop counting |
 | **Kafka** (`prod-events-default`) | outbound | Kafka | `user.reached_home_screen` analytics event | 11,278 produces | 2.87 ms | 4.03 ms | 9.35 ms | 0 | Event lost; screen unaffected (wrapped in try/catch) |
@@ -359,13 +373,13 @@ Canvas is a single Java web application in a Docker container, running as **one 
 
 | Property | Value | Source |
 |---|---|---|
-| Language / runtime | Java 21 (`eclipse-temurin:21-jdk`) | `build.gradle` toolchain; `Dockerfile` |
-| Framework | Spring Boot 3.4.4 | `build.gradle` plugins |
+| Language / runtime | 🔄 Java **25**, base image `441250065216.dkr.ecr.ap-south-1.amazonaws.com/golden-base-images/java-runtime:25` (JRE). First edition: Java 21, `eclipse-temurin:21-jdk` | `build.gradle` toolchain; `Dockerfile` |
+| Framework | 🔄 Spring Boot **3.5.16** (was 3.4.4). java-commons 3.7.0 (was 3.3.16), vance-commons 2.8.34 (was 2.8.6) | `build.gradle` |
 | HTTP server | Embedded Tomcat, port **8069**, context path **`/canvas`** | `application.yml` `server.port`, `server.servlet.context-path` |
 | Concurrency | **Virtual threads enabled** (`spring.threads.virtual.enabled: true`) | `application.yml` |
 | Tomcat threads | max 200, min-spare 10, max-connections 8192, accept-count 200 | `application.yml` `server.tomcat` |
-| JVM flags | `-XX:MaxRAMPercentage=50.0 -XX:+UseG1GC -XX:MaxGCPauseMillis=100 -XX:+UseStringDeduplication -XX:+UseContainerSupport` | `Dockerfile` `JAVA_TOOL_OPTIONS` |
-| APM | dd-java-agent 1.56.1, profiling + runtime metrics + log injection all on | `Dockerfile` |
+| JVM flags | `-XX:MaxRAMPercentage=${MAX_RAM_PERCENTAGE} -XX:+UseG1GC -XX:MaxGCPauseMillis=${MAX_GC_PAUSE_MS} -XX:+UseStringDeduplication -XX:+UseContainerSupport -Dlogging.level.root=info` (🔄 the RAM and GC-pause values are now build args `MAX_RAM_PERCENTAGE` and `MAX_GC_PAUSE_MS`, with defaults 50.0 and 100) | `Dockerfile` `JAVA_TOOL_OPTIONS` |
+| APM | 🔄 None in the image since #414 (`af146454`, 2026-11-10). The Dockerfile comment points to Odigos through k8s-manifests. First edition: dd-java-agent 1.56.1 | `Dockerfile` |
 | Graceful shutdown | `server.shutdown: graceful`, 30 s drain | `application.yml` |
 | Response compression | gzip for `application/json` over 1024 bytes | `application.yml` `server.compression` |
 | Prod pods | **1** (min = max = 1 across 168 samples/7d) | `kubernetes.pods.running{kube_deployment:canvas-service,env:prod}` |
@@ -403,7 +417,7 @@ flowchart TD
         CTA["ComponentTreeAssembler"]
     end
     subgraph L4["Generation"]
-        CODE["62 Java WRTs / 98 Java WUITs"]
+        CODE["Java WRTs / WUITs<br/>(deleted in #430)"]
         CFG["Config engine<br/>WrtRuleEvaluator + ComponentBindingResolver"]
     end
     subgraph L5["Data access"]
@@ -482,7 +496,7 @@ The header contract, from `SecureUserDeviceRichContext.java` and its parent `Sec
 | **ADR-4** | WRT returning **`null` filters the widget** (not an error) | Exceptions; a separate "visible" predicate | Hiding is the *normal* case, not a failure. Keeps error metrics clean | Every hidden card looks like a failure in telemetry |
 | **ADR-5** | Cache the **resolved layout tree**, not individual components | Per-component cache | The expensive part is the BFS walk, not the row read. A warm hit costs zero queries | Every request pays 3–4 batched queries |
 | **ADR-6** | **Whole-cache invalidation** on any skeleton write | Reverse index from component → layouts | Writes are rare admin operations; re-warming is ~3 batched queries per layout. Sidesteps maintaining a reverse index | Need to build and keep correct a component→layout index |
-| **ADR-7** | Config engine is **per-user flag-gated**, code path retained | Big-bang cutover | A config bug affects one whitelisted user, not the fleet. Kill switch is a single DB row | No safe rollback for a bad config row |
+| **ADR-7** | Config engine is **per-user flag-gated**, code path retained. 🔄 *Superseded in 2026-12:* #427 and #430 removed the flag and the code path | Big-bang cutover | A config bug affects one whitelisted user, not the fleet. Kill switch is a single DB row | No safe rollback for a bad config row. 🔄 Rollback is now "activate an older version" |
 | **ADR-8** | Config tables live in **L1 Caffeine, warmed at startup** | Lazy load; Redis | Platformisation roughly doubled per-request DB fan-out (5–6 → 11–12 queries), and most additions are whole-table reads independent of the request | First request after a deploy pays 12 queries |
 | **ADR-9** | Impression dedupe is **Redis SETNX**, not SQS content dedupe | SQS `messageDeduplicationId` content hash | Legitimate repeat impressions inside SQS's 5-minute window must still flow. Dedupe is per (user, session, key, type), 30-min TTL | Real impressions silently dropped |
 | **ADR-10** | Canvas owns its **SQS receive loop** rather than using the commons `EventConsumer` | commons `EventConsumer` | That class builds its routing map in its *constructor* from a fixed event list, so a new `event_registry` row needed a restart and a mis-subscribed queue was invisible | New event registrations need a pod restart |
@@ -491,6 +505,8 @@ The header contract, from `SecureUserDeviceRichContext.java` and its parent `Sec
 ---
 
 ## 6. Codebase tour
+
+> 🔄 **2026-12-21:** 761 main and 221 test Java files (901 and 218 at the first edition). `widget_generators/` has 26 files (was 294): only `ConfigBased*` adapters and 2 abstract classes. `documentation/widgets/` and `WIDGET_GENERATOR.md` are removed, and `reference/widgets` has 33 files. New packages: `overlay/` and `navbar/service/`. There are 36 widget types (was 28). The new ones are `nav_tag`, `nba_action_card_v2`, `product_balance_card`, `rate_send_card`, `reveal_rate_banner`, `send_card`, `trend_card` and `wealth_card`. New transformer: `transformer.select`.
 
 901 Java files under `src/main/java`, 218 under `src/test/java`.
 
@@ -601,15 +617,15 @@ canvas/
 
 #### What's happening (plain English)
 
-Canvas has three places it keeps things. **MySQL** holds the configuration of every screen — which cards exist, what they say, who sees them. It is small, it changes rarely, and almost all of it is loaded into the pod's memory at startup. **Redis** holds two short-lived things: cached copies of business data pulled from other services (so we do not ask the FX service for today's rate on every single request), and one-per-session markers used to count widget impressions. **Firestore** is not really a store for Canvas — it writes one timestamp document per user to poke the mobile app into refreshing.
+Canvas has three places it keeps things. **PostgreSQL** (🔄 MySQL until #438) holds the configuration of every screen — which cards exist, what they say, who sees them. It is small, it changes rarely, and almost all of it is loaded into the pod's memory at startup. **Redis** holds two short-lived things: cached copies of business data pulled from other services (so we do not ask the FX service for today's rate on every single request), and one-per-session markers used to count widget impressions. **Firestore** is not really a store for Canvas — it writes one timestamp document per user to poke the mobile app into refreshing.
 
 #### How it works in code
 
 | Store | Technology | Hosting | What lives there | Why this technology |
 |---|---|---|---|---|
-| **MySQL** | MySQL 8 via JDBI 3.41 + HikariCP | Shared RDS `vance-core-prod-london-01-common-mysql-1` (❓ inferred from naming; the exact `SQL_DB_HOST` value is in Parameter Store) | 16 configuration tables + 1 counter table | Relational config with versioning and uniqueness constraints. JDBI (not JPA) because every query is hand-written and the models are flat rows. |
+| **PostgreSQL** (🔄 since #438, 2026-12-09; MySQL 8 at the first edition) | PostgreSQL via JDBI 3.41 + HikariCP, driver `org.postgresql:postgresql`. Upserts use `ON CONFLICT … DO UPDATE` (`EXCLUDED.*`), JSON binds use `Types.OTHER` | Aurora PostgreSQL. URL `jdbc:postgresql://${.POSTGRES_DB_HOST}:5432/${.POSTGRES_DB_NAME}`, credentials `POSTGRES_DB_USERNAME` / `POSTGRES_DB_PASSWORD`. The prod cluster id is not in the repo | 16 configuration tables + 1 counter table + 4 overlay tables (V022–V024) | Relational config with versioning and uniqueness constraints. JDBI (not JPA) because every query is hand-written and the models are flat rows. |
 | **Redis** | Spring Data Redis / Lettuce | Shared ElastiCache `vance-core-prod-london-01-common-cache-1:6379/0` (confirmed from the span resource name `CONNECT:VANCE-CORE-PROD-LONDON-01-COMMON-CACHE-1.INTERNAL.GENORIM.XYZ:6379/0`) | Attribute value cache (`canvas:attr:*`), impression dedupe markers (`dedupe:*`), L1 cache-eviction pub/sub | TTL-native, shared across pods, cheap |
-| **Caffeine (in-process)** | Caffeine 3.1.8 | Pod heap | 13 named L1 caches over the config tables | Zero-network reads of data that changes a few times a week |
+| **Caffeine (in-process)** | Caffeine 3.1.8 | Pod heap | 12 named L1 caches over the config tables (🔄 `Canvas_featureFlag` removed) | Zero-network reads of data that changes a few times a week |
 | **Firestore** | Firebase Admin SDK 9.2.0 | GCP | One document per user in `HOME_SCREEN_V3_UPDATED` and `NAVBAR_UPDATED`, payload `{timestamp}` | The app already has a Firestore listener; no new transport needed |
 
 Connection pool (`application.yml` `app.database-configuration`):
@@ -1188,7 +1204,7 @@ The second is **business data**: today's exchange rate, this user's KYC status, 
 
 #### How it works in code
 
-**L1 (Caffeine, in-process).** 13 named caches, all configured under `canvas.l1-cache.caches` in `application.yml`:
+**L1 (Caffeine, in-process).** 12 named caches (🔄 13 at the first edition; `Canvas_featureFlag` removed), all configured under `canvas.l1-cache.caches` in `application.yml`:
 
 | Cache name | refresh-after-write | expire-after-write | maximum-size | Bounded? |
 |---|---|---|---|---|
@@ -1197,7 +1213,7 @@ The second is **business data**: today's exchange rate, this user's KYC status, 
 | `Canvas_eventRegistry` | 5 min | 30 min | — | whole table under a single `"all"` key |
 | `Canvas_assetRegistry` | 5 min | 30 min | — | whole table |
 | `Canvas_appVersionBoundary` | 5 min | 30 min | — | whole table |
-| `Canvas_featureFlag` | 5 min | 30 min | — | whole table |
+| ~~`Canvas_featureFlag`~~ (🔄 removed in #427) | 5 min | 30 min | — | whole table |
 | `Canvas_wrtConfig` | 5 min | 30 min | **500** | per-id |
 | `Canvas_wuitConfig` | 5 min | 30 min | **2000** | per-id |
 | `Canvas_layoutResolution` | 5 min | 30 min | **100** | per-key |
@@ -1220,7 +1236,7 @@ Cross-pod invalidation: `L1CacheEvictionPublisher` publishes to a Redis channel;
 | `USER` | `canvas:attr:{userId}:{attributeName}` |
 | `NONE` | never keyed |
 
-Reads are a single `MGET` for all cacheable attributes in the batch (104,379 `MGET` spans/7d); writes are individual `SET`s (344,770/7d); evictions are `DEL` (17,496/7d).
+Reads are a single `MGET` for all cacheable attributes in the batch (104,379 `MGET` spans/7d); writes were individual `SET`s at the first edition (344,770/7d). 🔄 Since `1490769d` (AS-11945) they go as one pipelined `SET EX` batch (`RedisClient.pipelinedSetEx`), and Redis errors now reach the breaker; evictions are `DEL` (17,496/7d).
 
 Policy resolution (`AttributeCachePolicyProvider`): registry row wins → else the legacy `ia-commons` jar map → else not cacheable. Every resolution increments `canvas.attribute.cache_policy.resolution{attribute, outcome=db|legacy|none}`. The class Javadoc records **"as of 2026-07-28, 15 of 42 attributes still resolve `legacy`"** — when that reaches zero, `LegacyCachePolicyProvider` can be deleted.
 
@@ -1340,6 +1356,14 @@ Everything is under the servlet context path **`/canvas`**. A full URL is theref
 Per-endpoint counts and percentiles come from **indexed APM spans** (`aggregate_spans`, `service:canvas-service env:prod operation_name:servlet.request`, last 7 days). Indexed spans are a retained sample: 80,896 servlet spans were indexed against 16,921,828 actual requests in the same window (`sum:trace.servlet.request.hits`), a retention ratio of ~0.48%. **Treat per-endpoint counts as proportions, not absolutes**, and prefer the trace-metric percentiles in [§13.3](#133-latency-profile) for service-level latency. Per-endpoint percentiles below are good enough to rank endpoints against each other.
 
 ### 8.1 Public API (client-facing, via Kong)
+
+> 🔄 **Updated 2026-12-21:**
+> - `POST /api/v1/attributes/query` is now `@Profile({"stg","local"})`, so prod returns 404 (`c535baed`).
+> - `TestSkeletonController` (`/test/skeletons/**`) and `test-data/test-layout-components.json` are deleted (`7c98fee7`).
+> - New: `POST /api/v1/overlays/interactions` (writes synchronously; overlays are off unless `.OVERLAY_ENABLED=true`) and `GET /api/v1/screens/promo/live` (polled).
+> - Screens can carry a `layout.overlay` field.
+> - Promo `type` adds `BOOSTER_RATE` (category `booster_rate_interstitial`, fallback `FX_RATES_HISTORY`).
+> - The navbar now resolves tag rules (§10.3).
 
 | Method | Path | Purpose | Auth | Share of sampled traffic | p50 | p95 | p99 | Flow |
 |---|---|---|---|---|---|---|---|---|
@@ -1519,6 +1543,8 @@ No body, no query params. Returns a `NavbarResponse`. See [§10.3](#103-flow-get
 Returns exactly **one of** `screen_details` or `screen_navigation_action`, never both. See [§10.9](#109-flow-get-apiv1screenspromo--serve-a-promo-interstitial).
 
 ### 8.2 Admin API
+
+> 🔄 **Updated 2026-12-21:** 17 admin controllers and **108** admin mappings (116 in total). `AdminConfigEngineController` and its 5 endpoints are deleted (#427). New: 18 overlay endpoints under `/admin/api/v1/overlays/{template-configs,rule-configs,resolutions}`. `DELETE` on a WRT or WUIT config now returns **409** while a component places it or another rule depends on it, and `?force=true` overrides (`08c3c443`). Admin GET, DELETE and activate on layout and navbar resolutions now need `priority` (V021).
 
 16 admin controllers, ~90 endpoints, all under `/admin/api/v1/`. Called by `canvas-admin-service` and by engineers with curl. **All are `permitAll`** ([§16](#16-security-privacy--compliance)).
 
@@ -1891,6 +1917,8 @@ flowchart TD
 
 ### 10.1 Flow: `POST /api/v1/screens/query` — generate a screen
 
+> 🔄 **Updated 2026-12-21:** `resolveMode` no longer returns `CODE_ONLY`. The only modes are `DB_OVER_CODE` (every user) and `SIMULATED_OVER_DB`. No Java WRT or WUIT is left. Per-user widgets now stay in a local map, not on the L1-cached shared `ResolvedLayoutSkeleton` (`f0bec7b8` fixed a cross-request race). Two steps are new: overlay planning (3b) and overlay resolution (5b). A per-request `RequestAttributeMemo` stops a value from being fetched twice (`2f5944e4`). `canvas.widget.skipped` now has the same tags everywhere: `phase` (`wrt` or `wuit`), `reason` and `wrt` (`f98432a3`).
+
 This is the flow. Everything else in the service exists to support it, or to configure it.
 
 #### What's happening (plain English)
@@ -2252,6 +2280,8 @@ Log line: `Widget resolution complete: 12 WRTs → 9 resolved to a WUIT → 9 wi
 
 ### 10.2 Attribute fetching: the shared subsystem
 
+> 🔄 **Updated 2026-12-21:** `RatePredictionAttributeSource` is deleted. The A/B split now comes from cohort-service prediction cohorts (`NEW_PREDICTION_*` and `PREDICTION_*`, `_TEST` / `_CONTROL`). Config `canvas.rate-prediction.enabled-by-country` (`.RATE_PREDICTION_ENABLED_AE` / `_GB`, boolean, default false) replaces the `RATE_PREDICTION_ROLLOUT_<CC>` percentage. After #430 nothing calls `RatePredictionConfig.isEnabledFor`, so this switch is dead config. New attribute sources: canopy-service (`banking_onboarding_status`) and midas (`free_transfer_balance`, `free_transfer_expiry_info`; midas always wins over app-server).
+
 Not an endpoint — the machine every flow above sits on.
 
 #### What's happening (plain English)
@@ -2394,6 +2424,8 @@ sequenceDiagram
 ---
 
 ### 10.3 Flow: `GET /api/v1/navbar` — resolve the bottom navigation bar
+
+> 🔄 **Updated 2026-12-21:** the navbar is no longer pure config. `NavbarTagResolver` runs tag rules through the WRT engine, with a user-data fetch (for example the gold balance from wealth), on the virtual-thread executor. Timeout: `canvas.navbar.tag.timeout` (`.NAVBAR_TAG_TIMEOUT`, default **1s**). It fails open. Metric: `canvas.navbar.tag.resolve` (timer, `outcome=shown|none|timeout|error`). The Javadoc says the navbar is fetched "about 6 a second on prod" (`d7efe803`).
 
 #### What's happening (plain English)
 
@@ -3474,6 +3506,8 @@ The full error-code vocabulary is `CanvasErrorTemplate` — 25 constants, listed
 
 ### 12.4 Logging, correlation and tracing
 
+> 🔄 **2026-12-21:** the dd-java-agent is removed from the Dockerfile, with all `DD_*` env vars (#414, `af146454`). The Dockerfile comment points to Odigos through k8s-manifests. The OpenMetrics `LABEL`s stay, and `logback.xml` still prints `dd.trace_id` / `dd.span_id`, which are now probably empty.
+
 **Pattern** (`src/main/resources/logback.xml`, single console appender, root level `info`):
 ```
 %d{yyyy-MM-dd HH:mm:ss} [%X{x-txn-id}] [%X{x-req-id}] [%X{x-device-id}] %-5p [%t] %c{1}:%L - dd.service=%X{dd.service} dd.trace_id=%X{dd.trace_id} dd.span_id=%X{dd.span_id} - %m%n
@@ -3517,6 +3551,8 @@ The **Zero Mutation Rule** from the guide: all instrumentation must be purely ad
 Prometheus name mapping: dots → underscores; `@Timed` timers gain `_seconds` with `_count`/`_sum`/`_max`; counters gain `_total` (which Datadog surfaces as `.count`); `DistributionSummary` keeps its name.
 
 ### 12.6 The config engine feature flag: the most important knob in the service
+
+> 🔄 **Removed in 2026-12 (#427, `aa702ee3`).** The config-engine flag, its whitelist, `/admin/api/v1/config-engine` and the kill switch no longer exist. Config is the only path for every user. To roll back a bad config, activate an older version. This section is kept for history.
 
 #### What's happening (plain English)
 
@@ -3624,6 +3660,8 @@ The commons `Currency` enum has gaps — no `SEK` despite Sweden being live — 
 
 ### 12.11 Feature flags and rollout controls
 
+> 🔄 **2026-12-21:** the config-engine flag is gone (#427). `RATE_PREDICTION_ROLLOUT_<CC>` is replaced by `.RATE_PREDICTION_ENABLED_<CC>` (boolean), which has no caller. New switches: `canvas.overlay.enabled` (`.OVERLAY_ENABLED`, default false), `canvas.navbar.tag.timeout` (default 1s), the FeatureLab flag `cb.<breaker>.mode` for each circuit breaker, and `app.db-failover.enabled` (`.DB_FAILOVER_ENABLED`, default false).
+
 | Control | Mechanism | Scope | Where |
 |---|---|---|---|
 | Config engine | `feature_flag` row + whitelist | per user | `/admin/api/v1/config-engine` |
@@ -3638,6 +3676,12 @@ The commons `Currency` enum has gaps — no `SEK` despite Sweden being live — 
 > 💡 **Why the percentage rollouts are modelled as attributes.** `PreKycAttributeSource`, `RateIntelligenceAttributeSource` and `RatePredictionAttributeSource` are `IAttributeSource` beans that make **no HTTP call** — they read the rollout percentage from config, bucket the user, and answer a boolean attribute (`pre_kyc_stepper_eligible`, `rate_intelligence_eligible`). That lets a rules engine that only understands attributes express "is this user in the experiment?" with no special-casing.
 
 ### 12.12 Circuit breakers and bulkheads
+
+> 🔄 **Updated 2026-12-21** (`724cb807`, `1490769d`, #431):
+> - **15 HTTP clients now have circuit breakers**, through `CircuitBreakerInterceptor` in `OkHttpDi`. Shared defaults: TIME_BASED 60 s window, 20 minimum calls, 50 % failure rate, 80 % slow-call rate, open 30 s, 5 half-open calls. Each service sets slow at 3 s. **Every HTTP breaker starts in `METRICS_ONLY`: it counts but never blocks.** The FeatureLab flag `cb.<breaker>.mode` (namespace `com.aspora.canvas`) switches the mode at runtime.
+> - **The Redis breaker** moved to commons as instance `redis`, `default-mode: ENABLED`: COUNT_BASED window 50, minimum 50 calls, slow ≥ 300 ms at an 80 % slow rate, **open 30 s (was 5 min)**, 3 half-open calls. The old `circuit-breaker.cache.*` keys are gone.
+> - **midas has no breaker.**
+> - The breaker metrics come from `circuitbreaker-commons-starter`, outside this repo.
 
 Resilience4j 2.2.0 is on the classpath. One circuit breaker is configured:
 
@@ -3663,6 +3707,8 @@ Wired through `server/circuit_breaker/CircuitBreakerFactoryDi` and `CircuitBreak
 ---
 
 ## 13. Production behaviour & metrics (Datadog)
+
+> 🔄 **2026-12-21:** the figures in this section were not re-queried. They describe 2026-09-01. Since #414 (2026-11-10) the image carries no dd-java-agent, so the APM-derived series (`trace.servlet.request.*`) may have no data after that date. The datastore is now PostgreSQL, so the MySQL latency figures no longer apply. See [§13.12](#1312-performance--metrics--changes-since-2026-09-01).
 
 ### 13.1 The single most important fact about Canvas telemetry
 
@@ -4042,11 +4088,39 @@ The pod uses about 4% of one core and 880 MB of RAM. It does not restart. All fi
 **The event pipeline breaks.** A registry row's `user_id_locator` is wrong. Every message for that event throws, retries once, and DLQs. **No monitor fires** — there is no DLQ alert. Cached attributes for that event stop being invalidated, so users see stale data until the TTL (5 s to 600 s). Detection today is manual: check the DLQ.
 
 
+### 13.12 Performance & Metrics — changes since 2026-09-01
+
+Added 2026-12-21. Compares `cffedd26` (first edition) with `master` @ `5a40fac1`.
+
+| Change | Value | Status | Source |
+|---|---|---|---|
+| HTTP circuit breakers | 15 clients, `METRICS_ONLY` by default. TIME_BASED 60 s, 20 minimum calls, 50 % failures, 80 % slow (slow = 3 s), open 30 s | Confirmed | `724cb807`; `application.yml` `resilience4j.circuitbreaker.*`, `vance.circuit-breaker.breakers.*` |
+| Redis breaker | COUNT_BASED 50, slow ≥ 300 ms at 80 %, open 30 s (was 5 min) | Confirmed | `1490769d`; `resilience4j.circuitbreaker.instances.redis` |
+| Attribute cache writes | One pipelined `SET EX` batch, not one `SET` per value | Confirmed | `1490769d`; `AttributeCacheLayer.cacheResults` |
+| Per-request attribute memo | A value is fetched at most once per screen request. Overlay attributes are fetched with phase 1 | Confirmed | `2f5944e4`; `RequestAttributeMemo.java` |
+| Shared-skeleton race fixed | Per-user widgets stay in a local map, not on the cached skeleton | Confirmed | `f0bec7b8` (#411) |
+| Navbar tag rules | One more WRT evaluation and user-data fetch per navbar call. 1 s timeout, fails open | Confirmed. Latency impact not measured | `d7efe803`; `NavbarTagResolver.java` |
+| More request-path reads | A `widget_engagement_counters` read per capped rung (serial), Redis rung holds, `$once_per_session` stamps. With overlays on: an uncached `overlay_resolution` query, an engagement read and a Redis session-anchor read per screen | Confirmed in code. Latency impact inferred | `METRICS.md`; `OverlayResolver.java`, `OverlayCandidateNarrower.java` |
+| SQS interceptor race | A java-commons bump fixes a race in `InterceptorChain` with poller-count 3 | Confirmed. The commit cites 57 `InterceptorChain.java:22` hits in prod London over 30 days | `0e7819b2` (#372) |
+| Aurora failover handler | Evicts the Hikari pool at 0 s, 15 s and 30 s on a `DB_FAILOVER` event. Off by default (`.DB_FAILOVER_ENABLED:false`) | Confirmed | `19388358`; `DbFailoverDi.java` |
+| Datastore | PostgreSQL (Aurora) replaces MySQL | Confirmed | #438 (`3d2278e4`) |
+| APM agent | dd-java-agent removed | Confirmed | `af146454` (#414) |
+| Virtual-thread metrics | `micrometer-java21` adds `jvm.threads.virtual.*`, including pinned threads | Confirmed | `d6e5815b`; `build.gradle` |
+| New custom metrics | `canvas.overlay.{served,none,session_capped,cooldown_capped,candidate.error,resolution.error,interaction.received,session_guard.*.error}`, `canvas.navbar.tag.resolve`, `canvas.navbar.tag.intro`, `canvas.cooldown.rung_cap.{read,outcome}`, `canvas.rung_hold.outcome`, `canvas.session_once.outcome`, `canvas.session_anchor.read.error`, `canvas.promo_screen.live` | Confirmed | `git grep '"canvas\.'` |
+| `canvas.widget.skipped` tags | The same tags at every call site: `phase` (`wrt` or `wuit`), `reason`, `wrt`. Before, mismatched tag sets made Prometheus drop series | Confirmed | `f98432a3`; `WidgetSkipCounter.java` |
+| Dashboards, monitors, SLOs, load tests | No change. `canvas-dashboard.json` is unchanged. No load-test files | Confirmed | `git diff --stat` |
+
+**Figures that are in the repo:** the navbar is fetched "about 6 a second on prod" (`NavbarTagResolver` Javadoc). A Redis read "takes ~1 ms" (`application.yml` comment).
+
+**Not found in repo (fill in by hand):** every §13 figure on the current stack (rps, p50/p95/p99, error rates, SQS throughput, pod count, CPU, memory, restarts, dependency latencies). Overlay read-path latency and traffic. `/overlays/interactions` volume. Navbar tag latency and timeout rate. `/screens/promo/live` poll rate. canopy-service and midas latency. Breaker failure and slow rates. PostgreSQL query latency (replaces the MySQL ~0.9/2.1 ms). Pipelined Redis write latency. DB failover events. Pinned virtual threads. Memo hit rate (no metric exists).
+
 ---
 
 ## 14. Failure modes & resilience
 
 ### 14.1 Failure scenario matrix
+
+> 🔄 **2026-12-21:** HTTP clients now have circuit breakers, but they run in `METRICS_ONLY` and do not block (§12.12). The Redis breaker opens for 30 s, not 5 min. Database failover now has an optional handler (`app.db-failover.*` evicts the Hikari pool on a `DB_FAILOVER` event, off by default). The database is PostgreSQL (Aurora), not MySQL.
 
 | # | What fails | Blast radius | How it manifests to the user | Detection | Mitigation | Auto or manual |
 |---|---|---|---|---|---|---|
@@ -4118,6 +4192,8 @@ flowchart TD
 
 ### 14.5 Resilience mechanisms that exist
 
+> 🔄 **2026-12-21:** the config-engine kill switch is gone (#427). New mechanisms: 15 HTTP circuit breakers (metrics-only by default), the Aurora failover pool eviction (off by default), and WRT/WUIT delete protection (409 while in use). Empty beneficiary and prediction hosts no longer degrade softly: per the `application.yml` comments these URLs must be set, and in stg and prod an empty breaker URL stops startup.
+
 | Mechanism | Where | What it protects |
 |---|---|---|
 | Fail-open attribute fetch | `AttributesFetcher` — never throws | One bad source cannot 500 a screen |
@@ -4144,6 +4220,8 @@ Written for someone paged at 3am who has never touched this service.
 
 ### 15.1 First five minutes
 
+> 🔄 **2026-12-21:** the image carries no dd-java-agent since #414, so APM views (`trace.servlet.request.*`) may be empty. Before your first on-call, confirm where traces and metrics land now. The Dockerfile comment names Odigos.
+
 1. **Open the dashboard**: https://app.datadoghq.eu/dashboard/h4n-t3u-kgr/canvas---application-performance — set `$env` to `prod`. **Only the trace-based widgets will have data.**
 2. **Check the pod**: `kubectl -n <ns> get pods -l app=canvas-service` on `vance-core-prod-london-01-application-cluster`. There should be exactly **one**, `Running`, `1/1`.
 3. **Check throughput**: `sum:trace.servlet.request.hits{service:canvas-service,env:prod}.as_rate()`. Normal for the hour is in [§13.2](#132-traffic-profile) — 10 rps at midnight UTC, 42 rps at 15:00.
@@ -4152,6 +4230,8 @@ Written for someone paged at 3am who has never touched this service.
 6. **Check the DLQs** — nothing alerts on these: `avg:aws.sqs.approximate_number_of_messages_visible{queuename:eventbus-canvas-ext-events-queue-prod-01-dlq}` and the `.fifo` one. Both should be 0.
 
 ### 15.2 Deploy and rollback
+
+> 🔄 **Updated 2026-12-21:** only the EKS workflows remain: `deploy-canvas-service-eks-prod-london.yml` and `deploy-canvas-service-eks-stage-mumbai.yml` (shared-lib `build.yaml@main`, `java_version: "25"`). `canvas-prod.yml` (ECS) and `deploy-canvas-staging.yml` are deleted (#436). Every merge to `master` comes from `pre-prod`. Whether shared-lib runs tests, and the EKS rollback path, are defined outside this repo.
 
 **Pipelines** (`.github/workflows/`):
 
@@ -4183,6 +4263,8 @@ Written for someone paged at 3am who has never touched this service.
 | Skip cache warming | `.L1_CACHE_WARM_ON_STARTUP=false` in Parameter Store — falls back to lazy loading, no rollback needed. Use if a bad config row is making startup slow. |
 
 ### 15.4 Common operational tasks
+
+> 🔄 **2026-12-21:** the config-engine whitelist tasks are obsolete (#427). To roll back a widget config, activate an older version. `DELETE /wrt-configs/{id}` returns 409 while the row is in use. Pass `?force=true` only when you mean it.
 
 **Turn the config engine off for everyone (the big kill switch)**
 ```bash
@@ -4532,6 +4614,8 @@ Everything else — timeouts, pool sizes, cache TTLs, queue poller counts — co
 
 ### 17.3 Configuration reference
 
+> 🔄 **2026-12-21:** the database keys are `.POSTGRES_DB_HOST`, `.POSTGRES_DB_NAME`, `POSTGRES_DB_USERNAME` and `POSTGRES_DB_PASSWORD`. The pool keys keep the `.SQL_DB_*` names. `RATE_PREDICTION_ROLLOUT_<CC>` is replaced by `.RATE_PREDICTION_ENABLED_<CC>`. New keys: `.OVERLAY_ENABLED`, `.NAVBAR_TAG_TIMEOUT`, `.DB_FAILOVER_ENABLED`, `.DB_FAILOVER_CLUSTER_ID`, `.FEATURELAB_SERVICE_URL`, `FEATURELAB_SERVICE_TOKEN`, `clients.canopy-service.*`, `clients.midas.*` and `vance.circuit-breaker.breakers.*`. The old `circuit-breaker.cache.*` keys are gone.
+
 `${.FOO}` = AWS Parameter Store. `${FOO}` = AWS Secrets Manager. Defaults shown after `:`.
 
 **Server and runtime**
@@ -4610,6 +4694,8 @@ Clients with **empty defaults on purpose** (so a missing key degrades one attrib
 
 ### 17.4 CI/CD pipeline
 
+> 🔄 **Updated 2026-12-21:** only the two EKS workflows remain (#436). The ECS pipeline and the `-x test` step below are gone. The image uses `golden-base-images/java-runtime:25` and builds with `java_version: "25"`.
+
 ```mermaid
 flowchart LR
     A["feature branch"] -->|PR| B["sandbox"]
@@ -4644,6 +4730,8 @@ flowchart LR
 | Release cadence | Every merge to `master`. ❓ Unverified how often that is in practice. |
 
 ### 17.5 Building and running locally
+
+> 🔄 **2026-12-21:** build and run with JDK 25. A local database must be PostgreSQL now.
 
 ```bash
 ./gradlew build          # compile + test
@@ -4760,14 +4848,16 @@ The honest list. Ordered roughly by how much they should worry you.
 | 2 | **No production metrics.** Every `canvas_*` metric exists in code and on stage; **none** reach prod Datadog. | Widget drops, cache misses, cooldown suppressions, event-registry outcomes are all invisible in prod. A screen that renders zero widgets is indistinguishable from a healthy one. | `sum:canvas_screen_generate_seconds_count{env:prod}` → no series; `{*} by {env}` → `env:stage` only |
 | 3 | **No production logs in Datadog.** | Debugging depends on CloudWatch, and the documented stage log group **does not exist**; prod is unconfirmed. | `search_datadog_logs service:canvas-service` 7d → 0 results; `documentation/guides/CLOUDWATCH_LOG_SEARCH.md` warning box |
 | 4 | **`SecurityConfig` is `permitAll` on `/**`**, including ~90 admin endpoints, an unauthenticated per-user attribute read, and a client-supplied layout override. | Anything with network reach can read any user's financial attributes and rewrite every screen. | `config/SecurityConfig.java:30` |
-| 5 | **`POST /api/v1/attributes/query`** returns any user's raw attribute values for a caller-supplied `x-user-id`, with no validation and no allow-list. | Direct PII read. Unused in prod (0 sampled hits/7d), so removing it is cheap. | `controller/AttributeSourceController.java` |
+| 5 | ✅ *Fixed in 2026-12 (`c535baed`): stg and local only.* **`POST /api/v1/attributes/query`** returns any user's raw attribute values for a caller-supplied `x-user-id`, with no validation and no allow-list. | Direct PII read. Unused in prod (0 sampled hits/7d), so removing it is cheap. | `controller/AttributeSourceController.java` |
 | 6 | **`layout_id` override on the public screen endpoint** bypasses cohort and version targeting. Marked `// todo -> temp for testing`. | Any caller can render any layout. | `dto/request/ScreenContextRequest.java`; `LayoutResolver.java:66` |
-| 7 | **`TestSkeletonController` is mapped in production** at `/test/skeletons/**` with a `POST /load-test-layout`, no profile guard. | Unauthenticated write-ish surface. 0 sampled prod hits. | `controller/TestSkeletonController.java` |
+| 7 | ✅ *Fixed in 2026-12 (`7c98fee7`): deleted.* **`TestSkeletonController` is mapped in production** at `/test/skeletons/**` with a `POST /load-test-layout`, no profile guard. | Unauthenticated write-ish surface. 0 sampled prod hits. | `controller/TestSkeletonController.java` |
 | 8 | **No DLQ alert.** The only production detector for a `bad_config` event is someone looking at the queue. | Silent staleness. | Monitor inventory in [§13.8](#138-monitors-and-slos) |
-| 9 | **Two prod deploy pipelines fire on every push to `master`** (ECS + EKS). | Unclear which is authoritative; a rollback might target the wrong one. | `.github/workflows/canvas-prod.yml` and `…-eks-prod-london.yml`, both `push: branches: [master]` |
-| 10 | **CI skips tests** (`./gradlew clean build -x test`). | Nothing between a merge and production but review. | both prod workflows |
+| 9 | ✅ *Fixed in 2026-12 (#436): only EKS remains.* **Two prod deploy pipelines fire on every push to `master`** (ECS + EKS). | Unclear which is authoritative; a rollback might target the wrong one. | `.github/workflows/canvas-prod.yml` and `…-eks-prod-london.yml`, both `push: branches: [master]` |
+| 10 | 🔄 *2026-12: the `-x test` workflows are deleted. Whether shared-lib `build.yaml` runs tests is not in this repo.* **CI skips tests** (`./gradlew clean build -x test`). | Nothing between a merge and production but review. | both prod workflows |
 
 ### 19.2 Data-layer landmines
+
+> 🔄 **2026-12-21:** V021 adds `priority` to the unique keys: `uq_layout_screen_country_diaspora_cohort_priority` and `uq_navbar_cohort_country_diaspora_priority`. The database is now PostgreSQL. The Flyway files in `db/migration` (V002–V025) are still in MySQL syntax, and the PostgreSQL DDL is not in the repo. The `feature_flag` table has no code reader.
 
 | Issue | Detail |
 |---|---|
@@ -5214,6 +5304,7 @@ Where a figure could not be obtained, the document says **"⚠️ Not instrument
 | Date | Change |
 |---|---|
 | 2026-09-01 | Initial version. Written from a full read of `src/main/`, `src/main/resources/`, `.github/workflows/`, `documentation/`, and 20 Datadog queries against `env:prod` (APM, AWS integrations, Kubernetes) plus `env:stage` (custom metrics). |
+| 2026-12-21 | Refresh against `master` @ `5a40fac1` (`cffedd26..5a40fac1`, PRs #348–#457). PostgreSQL replaces MySQL (§4, §7.1, §17.3, §19.2). Config-only widget path; config-engine flag and Java widgets removed (§2, §5, §6, §10.1, §12.6, §15.4). HTTP and Redis circuit breakers (§12.12, §14). Overlays, navbar tag rules, new endpoints and dependencies (§4, §8, §10.2, §10.3). Java 25, Boot 3.5.16, golden image, no Datadog agent, EKS-only deploys (§5.1, §12.4, §15, §17.4). §19.1 items 5, 7 and 9 fixed. Added §13.12. §13 telemetry was not re-queried. |
 
 ---
 

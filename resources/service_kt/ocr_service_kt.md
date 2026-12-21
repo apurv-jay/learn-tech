@@ -3,8 +3,11 @@
 **Repository:** `github.com/vance-club/ocr-service`
 **Service name (Datadog / ECS):** `ocr-service`
 **Document written:** 2026-09-01
+**Last updated:** 2026-12-21 · **Code state:** branch `main` @ `3069688` (`30696881f5127ed6ad5cc7e4e38423a62315244e`, 2026-04-15)
 **Telemetry window:** 30 days ending 2026-09-01 (7 days where noted)
 **Author's role:** outgoing owner. Reader: a new joiner on day one with no repo access and no company context.
+
+> 🔄 **2026-12-21 refresh.** `main` has no new commits since 2026-04-15, so the code this document describes did not change. This pass corrects five details that did not match the code: the dev document `poller-count` (§9.1, §17.1), the prod retry count (§4), the unmentioned `retry-on-connection-failure: true` (§12.10, §17.2), two untracked files in the §6 tree, and the "production is one merge behind `main`" claim (§17.5, §21 #16). It also adds [§13.13 Performance & Metrics](#1313-performance--metrics--code-defined-limits). The production figures in §13 were not re-queried. They still describe the 30 days to 2026-09-01.
 
 ---
 
@@ -381,7 +384,7 @@ flowchart LR
 
 > ⚠️ **Gotcha:** the field is called `s3_url` on both the API and the table, but it is **not a URL**. It is a bare S3 object key, e.g. `user_12345/passport_front.jpg`. It is combined with the separate `bucket_name` at fetch time in `OcrDocumentProcessingService.fetchImageAsBase64()` (`service/OcrDocumentProcessingService.java:62`). Passing a real `s3://bucket/key` URL here will fail at `GetObject`.
 
-**Why there is no circuit breaker on OpenRouter.** There genuinely isn't one — no Resilience4j, no fallback provider, no bulkhead. The reasoning is that failure is already asynchronous and bounded: a failing document consumes one consumer thread for at most the 140-second call timeout, then fails, retries once, and lands in `FAILED`. Nothing user-facing blocks on it. The cost is that a sustained OpenRouter outage will burn the whole retry budget of every in-flight document and mark them all `FAILED`, requiring a manual replay. See [§14](#14-failure-modes--resilience) and [§19.4](#194-no-circuit-breaker-and-no-provider-fallback).
+**Why there is no circuit breaker on OpenRouter.** There genuinely isn't one — no Resilience4j, no fallback provider, no bulkhead. The reasoning is that failure is already asynchronous and bounded: a failing document consumes one consumer thread for at most the 140-second call timeout, then fails and lands in `FAILED`. In prod the first failure is terminal: `processing.max-retries` is **1** (`application-prod.yaml:43`). The base value of 2 applies only to a profile that does not override it (§10.5, §19.17). Nothing user-facing blocks on it. The cost is that a sustained OpenRouter outage will burn the whole retry budget of every in-flight document and mark them all `FAILED`, requiring a manual replay. See [§14](#14-failure-modes--resilience) and [§19.4](#194-no-circuit-breaker-and-no-provider-fallback).
 
 > 💡 **Why:** `retry-attempts: 0` on the `llm` OkHttp client is deliberate, not an oversight. Retrying a 90-second vision call inside the HTTP client would multiply the tail latency and hold the SQS message hostage past its visibility timeout. Retry is handled one level up, by SQS redelivery plus the `retry_count` column.
 
@@ -755,8 +758,8 @@ ocr-service/
 ├── README.md                          accurate architecture + API reference
 ├── CLAUDE.md                          project conventions (accurate)
 ├── service_readme.md                  ⚠️ STALE — describes a removed architecture, see §19.11
-├── HELP.md                            Spring Initializr boilerplate; only real content: package is ocr_service not ocr-service
-├── ocr_service_kt.md                  this document
+├── HELP.md                            (local only: gitignored, not in git) Spring Initializr boilerplate; only real content: package is ocr_service not ocr-service
+├── ocr_service_kt.md                  this document (local only: untracked, not in git)
 ├── docker/
 │   ├── Dockerfile-prod                temurin 21, dd-java-agent, -Xms2g -Xmx3g  ← see §19.1
 │   └── Dockerfile-stg                 same but -Xms1g -Xmx1536m
@@ -796,7 +799,7 @@ ocr-service/
     │   │   ├── TenantConfig.java               tenant_configs
     │   │   └── enums/                          5 enums — see §11
     │   ├── repository/                         3 Spring Data JPA interfaces, 8 derived queries total
-    │   ├── service/                            8 classes — see the orchestrator/persistence split in §5.3
+    │   ├── service/                            9 classes — see the orchestrator/persistence split in §5.3
     │   ├── consumer/
     │   │   ├── OcrDocumentConsumer.java        FIFO queue → OcrDocumentProcessingService
     │   │   └── OcrCompletionConsumer.java      standard queue → status guard → Kafka
@@ -1829,7 +1832,7 @@ Example message body:
 | `MessageDeduplicationId` | `document_id` (the row's UUID) | `publishToSqs()` |
 | Ordering guarantee | Per `request_id`. Documents of one batch are processed strictly in order; different batches proceed in parallel. |
 | Delivery guarantee | Exactly-once within the 5-minute dedup window; at-least-once beyond it |
-| Consumers per task | `poller-count`: **5** prod, **3** stage, **1** dev/local | `application-{env}.yaml` |
+| Consumers per task | `poller-count`: **5** prod, **3** stage, **5** dev (base default: `application-dev.yaml` sets only the completion queue), **1** local | `application-{env}.yaml` |
 | Fleet concurrency | 5 × 4 tasks = **20 pollers** in prod | |
 | Batch size | ❓ Unverified — set by `SqsClientConfig.defaultConfig()` in msg-commons, not in this repo |
 | Visibility timeout | ❓ Unverified — AWS-side |
@@ -3627,7 +3630,7 @@ The only numerics the service itself handles are confidence scores, stored as `B
 | Feature flags | None. No flag client, no toggles. The only runtime switches are config properties (`ocr.processing.default-provider`, `queues.*.polling-enabled`, `llm.model`), each requiring a restart. |
 | Rate limiting | None. No limiter, no per-tenant quota, no concurrency cap beyond `poller-count`. |
 | Circuit breakers | None. No Resilience4j, no Hystrix, no bulkheads. |
-| Retries | Hand-written loops only: 2 attempts for each SQS publish, 3 for optimistic-lock conflicts, `max-retries` for document processing. OkHttp `retry-attempts` is `0` on both profiles. |
+| Retries | Hand-written loops only: 2 attempts for each SQS publish, 3 for optimistic-lock conflicts, `max-retries` for document processing. OkHttp `retry-attempts` is `0` on both profiles. Both profiles also set `retry-on-connection-failure: true` (`application.yaml:68,81`). This may allow one retry when a connection fails (inferred: the mapping is in java-commons `OkHttpClientFactory`). |
 | Timeouts | Only on the LLM HTTP client. **No JDBC query timeout, no `HikariCP` connection timeout override, no S3 SDK timeout override, no Kafka delivery timeout override.** |
 
 > 🔥 **Incident risk — `queues.*.polling-enabled` is the only kill switch, and it needs a redeploy.** During an OpenRouter incident there is no way to stop consuming, no way to slow down, and no way to shed load without changing configuration and restarting all four tasks. In the meantime every document burns its (single, in production) retry and lands in `FAILED`, requiring a manual replay once the provider recovers. The nearest equivalent capability elsewhere in the estate is the `ai_document_qc_enabled` flag on `verification-service`, whose monitor runbook names "toggle the flag off" as the mitigation — this service has no such lever. See [§19.4](#194-no-circuit-breaker-and-no-provider-fallback).
@@ -3637,6 +3640,8 @@ The only numerics the service itself handles are confidence scores, stored as `B
 ## 13. Production behaviour & metrics (Datadog)
 
 **Datadog site:** `app.datadoghq.eu`. **Service tag:** `ocr-service`. **Window:** 30 days ending 2026-09-01 unless stated. Every number below came from a real query, and the query is printed with it. Where a figure does not exist, this section says so explicitly rather than estimating.
+
+> 🔄 **2026-12-21:** the figures below were not re-queried. They describe the 30 days to 2026-09-01. The code did not change since, so the code-defined limits in [§13.13](#1313-performance--metrics--code-defined-limits) still apply.
 
 ### 13.1 The headline: this service has never done its job in production
 
@@ -4019,6 +4024,30 @@ Because nothing real has ever run, this is a projection based on the code — �
 
 **The lesson.** A total dependency outage on the critical path of this service currently produces **zero alerts from this service**. Detection depends entirely on a downstream team noticing bad data. The three fixes that change this — the `FAILED`-rate metric, an LLM error-rate monitor cloned from `verification-service`, and log shipping — are all in [§19](#19-known-issues-tech-debt--gotchas).
 
+### 13.13 Performance & Metrics — code-defined limits
+
+Added 2026-12-21. Every row comes from the code at `main` @ `3069688`. None of these values changed since the first edition.
+
+| Item | Value | Source |
+|---|---|---|
+| LLM HTTP client timeouts | connect 10 s, read 90 s, write 30 s, call 140 s | `application.yaml:72-75` |
+| LLM HTTP retries | `retry-attempts: 0`, `retry-on-connection-failure: true` | `application.yaml:80-81` |
+| LLM connection pool | 20 idle connections, 1 min keep-alive | `application.yaml:77-78` |
+| Default OkHttp profile (no client uses it) | 10 / 30 / 15 / 60 s, pool 50, 5 min keep-alive | `application.yaml:57-68` |
+| Document consumers per task | prod 5, stg 3, dev 5 (base default), local 1 | `application*.yaml` `poller-count` |
+| Completion consumers per task | 1 in every profile | `application*.yaml` `poller-count` |
+| Document processing attempts | prod 1 (no retry), base 2, local 1 | `application-prod.yaml:43`, `application.yaml:94`, `application-local.yaml:23` |
+| SQS publish attempts | 2 (document and completion) | `OcrRequestService.java:77`, `OcrRequestCompletionService.java:54` |
+| Optimistic-lock retries | 3 | `OcrRequestCompletionService.java:25` |
+| Prompt cache | In-process `ConcurrentHashMap`, no TTL, at most 15 keys (one per `DocumentType`) | `PromptTemplateEngine.java:24` |
+| LLM request | `max-tokens` 4096, `temperature` 0.1, JSON-object response | `application.yaml:51-52` |
+| JVM heap | prod `-Xms2g -Xmx3g`, G1, `MaxGCPauseMillis=100`. stg `-Xms1g -Xmx1536m` | `docker/Dockerfile-prod:40`, `docker/Dockerfile-stg:40` |
+| Not set in the app | HikariCP pool size (Spring Boot default), Tomcat threads, S3 and SQS SDK timeouts, rate limits | all `application*.yaml`, `S3Config.java`, `SqsConfig.java` |
+| Custom metrics | None: no Micrometer `MeterRegistry` and no StatsD in `src/`. Telemetry comes from dd-java-agent 1.56.1 (runtime metrics and profiling on) | `docker/Dockerfile-prod` |
+| Monitors, dashboards, SLOs, load tests | None defined in the repo | `git ls-files` |
+
+**Not found in repo (fill in by hand):** QPS and throughput, p50/p95/p99 latency, error rate, SLA or SLO, capacity and load-test results, ECS desired task count and task size, SQS queue attributes (visibility timeout, delay, `maxReceiveCount`), and the SQS consumer batch size (set in java-commons `SqsClientConfig.defaultConfig()`).
+
 ---
 
 ## 14. Failure modes & resilience
@@ -4075,7 +4104,7 @@ The one genuine resilience property is that the **write path stays available dur
 | One SQS message per document | A poison document cannot block its siblings — except that FIFO ordering *within a message group* means a document stuck at the head of its batch does delay the rest of that batch |
 | `retry_count` / `max-retries` | A permanently failing document cannot loop forever |
 | `poller-count` | Caps concurrent LLM calls at 5 per task, 20 fleet-wide — an implicit rate limit on spend |
-| `call-timeout-seconds: 140` | Caps how long one document can hold a consumer thread |
+| `call-timeout-seconds: 140` | Caps how long the LLM call can hold a consumer thread. S3 `GetObject` and JDBC have no timeout set in the app, so they are not capped (§12.10) |
 | Optimistic locking + 3 retries | Bounds contention on the parent row |
 | Four tasks | One task dying removes 25 % of capacity, not all of it |
 
@@ -4664,7 +4693,7 @@ This service handles some of the most sensitive personal data the company holds.
 | Database | `localhost:5432/ocr_db`, `postgres`/`postgres` | Secrets Manager | Secrets Manager | Secrets Manager |
 | `show-sql` | `true` | off | off | off |
 | Queues | LocalStack `http://localhost:4566/...` | SSM | SSM | SSM |
-| Document `poller-count` | 1 | 1 (base default) | **3** | **5** |
+| Document `poller-count` | 1 | **5** (base default) | **3** | **5** |
 | Completion `poller-count` | 1 | 1 | 1 | 1 |
 | `polling-enabled` | `true` | `true` | `true` | `true` |
 | `ocr.processing.max-retries` | **1** | 2 (base) | 2 (base) | **1** |
@@ -4708,6 +4737,7 @@ Every property, its source, and the blast radius of changing it.
 | `clients.okhttp.client-config-map.llm.timeout.call-timeout-seconds` | `application.yaml` | **140** | Total LLM call budget | Lower → more timeouts; higher → threads held longer |
 | `clients.okhttp.client-config-map.llm.timeout.read-timeout-seconds` | `application.yaml` | 90 | Socket read | Same trade-off |
 | `clients.okhttp.client-config-map.llm.retry.retry-attempts` | `application.yaml` | **0** | HTTP-level retries | Deliberately 0 ([§4](#4-where-this-service-sits-system-context)) |
+| `clients.okhttp.client-config-map.llm.retry.retry-on-connection-failure` | `application.yaml` | `true` | Connection-level retry flag | May allow one retry on a failed connect (inferred). Confirm in java-commons `OkHttpClientFactory` |
 | `clients.okhttp.client-config-map.llm.pool.*` | `application.yaml` | 20 idle, 1 min keep-alive | Connection pool | Minor |
 | `events.producer.default-event-topic` | SSM `.EVENT_TOPIC` | ❓ Unverified | Kafka topic | Wrong = events go nowhere |
 | `events.producer.producer-config.bootstrap-servers` | SSM `.KAFKA_BOOTSTRAP_SERVERS` | ❓ Unverified | Kafka brokers | Wrong = completion consumer throws → DLQ |
@@ -4789,7 +4819,7 @@ flowchart TD
 | `pre-prod` | Integration; the repository's default branch (`origin/HEAD → origin/pre-prod`) | nothing |
 | `ft/ocr_service` | Feature branch | nothing |
 
-> ⚠️ **Gotcha — the global convention in `~/.claude/CLAUDE.md` says `sandbox` → staging and `main` → production, and that matches the workflows. But the default branch here is `pre-prod`, and PRs in the history target `pre-prod` before `main`.** So the real flow is `ft/* → pre-prod → main`. The deployed production image reports git SHA `d1a093a`, which is `pre-prod`'s head, while the local `main` is at `3069688` — **production is running one merge behind `main`.** ❓ Unverified whether that is intentional or a missed deploy.
+> ⚠️ **Gotcha — the global convention in `~/.claude/CLAUDE.md` says `sandbox` → staging and `main` → production, and that matches the workflows. But the default branch here is `pre-prod`, and PRs in the history target `pre-prod` before `main`.** So the real flow is `ft/* → pre-prod → main`. The deployed production image reports git SHA `d1a093a`, which is `pre-prod`'s head, while the local `main` is at `3069688` — **production is running one merge behind `main`.** 🔄 *2026-12-21:* `d1a093a` and `3069688` have the same tree (`df70987`). Production runs the same code as `main`. Only the merge commit differs. ❓ Unverified whether that is intentional or a missed deploy.
 
 ---
 
@@ -5275,7 +5305,7 @@ Everything I could not establish from the code or the telemetry. Each is flagged
 | 13 | **What retention period applies to `ocr_documents`, and how is a right-to-erasure request served?** | No policy, no mechanism ([§16.5](#165-data-retention-and-deletion)) | Compliance |
 | 14 | **Why does `stg` report no APM data?** | Staging is unobservable; changes cannot be validated before production ([§17.1](#171-environments)) | Check whether the stage ECS service is running and whether its Datadog agent is configured |
 | 15 | **Is there a `dev` environment at all?** | `application-dev.yaml` exists; no workflow deploys it | Platform team |
-| 16 | **Is production intentionally one merge behind `main`?** | The deployed image reports git SHA `d1a093a` (`pre-prod` head) while `main` is `3069688` ([§17.5](#175-branch-model)) | Check the last prod workflow run |
+| 16 | **Is production intentionally one merge behind `main`?** | The deployed image reports git SHA `d1a093a` (`pre-prod` head) while `main` is `3069688` ([§17.5](#175-branch-model)) | Check the last prod workflow run. 🔄 *2026-12-21:* both SHAs have the same tree (`df70987`), so the code is identical |
 | 17 | **Where is the Datadog Agent's OpenMetrics check configured?** | It scrapes `/beacon-service/metrics` on this service, producing 149,134 pointless 404s ([§13.2](#132-traffic-profile)) | Find the ECS task definition's Datadog labels / agent config |
 | 18 | **What is `SqsClientConfig.defaultConfig()` in msg-commons?** Batch size, wait time, concurrency | Determines actual consumer behaviour; only inferable from metrics today | Read `java-commons` 3.3.4 |
 | 19 | **What is the ECS task's IAM role, and can it read arbitrary S3 buckets?** | `bucket_name` is caller-supplied and unvalidated ([§12.3](#123-validation)) — the role's scope is the only control | Inspect the task role policy |
@@ -5551,6 +5581,7 @@ Every figure in [§13](#13-production-behaviour--metrics-datadog) came from one 
 | Date | Change |
 |---|---|
 | 2026-09-01 | Initial version. Written from a full read of the codebase at branch `ft/ocr_service` (`3069688`) and 30 days of Datadog telemetry ending 2026-09-01. Production is running git SHA `d1a093a`. |
+| 2026-12-21 | Refresh against `main` @ `3069688` (no new commits on `main`). Corrected the dev document `poller-count` (5, not 1), the prod retry count (no retry), the untracked `HELP.md` and KT file in the §6 tree, and the `service/` class count (9). Documented `retry-on-connection-failure: true`. Resolved §17.5 and §21 #16: `d1a093a` and `3069688` have the same tree. Added §13.13. §13 telemetry was not re-queried. |
 
 ---
 
